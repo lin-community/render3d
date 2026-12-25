@@ -1,0 +1,562 @@
+//! Pre-unpacked per-frame lights/fog, per-draw-call material/texture metadata,
+//! and `F32` shadow matrix helpers for `SoftRenderer3d`.
+
+import core.math
+import core.mem
+import vecmath
+
+/// Pure `F32` fast inverse square root (`1 / sqrt(x)`): 2 Newton-Raphson iterations
+/// give `< 1e-6` relative error with zero divisions and zero `F64` conversions.
+@NoGC
+fun FastInvSqrtF32(x: F32) -> F32 {
+	if x <= 1e-12f32 {
+		return 0.0f32
+	}
+	let half = x * 0.5f32
+	// SAFETY: pure value-preserving IEEE-754 F32 <-> U32 bit reinterpretation.
+	let bits = unsafe { mem.BitCast[U32, F32](x) }
+	// SAFETY: pure value-preserving IEEE-754 U32 <-> F32 bit reinterpretation.
+	var y = unsafe { mem.BitCast[F32, U32](0x5F375A86u32 - (bits >> 1u32)) }
+	y = y * (1.5f32 - half * y * y)
+	y = y * (1.5f32 - half * y * y)
+	y
+}
+
+/// Binary exponentiation for positive integer exponents (`base` in `[0, 1]`).
+@NoGC
+fun FastPowIntF32(base: F32, expIn: I64) -> F32 {
+	var res: F32 = 1.0f32
+	var b = base
+	var e = expIn
+	for e > 0 {
+		if (e & 1) != 0 {
+			res *= b
+		}
+		e >>= 1
+		if e > 0 {
+			b *= b
+		}
+	}
+	res
+}
+
+@NoGC
+fun FastFloorI64(x: F32) -> I64 {
+	let ti = x as I64
+	if ti as F32 > x { ti - 1 } else { ti }
+}
+
+@NoGC
+fun FastCeilI64(x: F32) -> I64 {
+	let ti = x as I64
+	if ti as F32 < x { ti + 1 } else { ti }
+}
+
+@NoGC
+fun Min3F32(a: F32, b: F32, c: F32) -> F32 {
+	let m = if a < b { a } else { b }
+	if c < m { c } else { m }
+}
+
+@NoGC
+fun Max3F32(a: F32, b: F32, c: F32) -> F32 {
+	let m = if a > b { a } else { b }
+	if c > m { c } else { m }
+}
+
+@NoGC
+fun PackRgbaFastF32(r: F32, g: F32, b: F32, a: F32) -> U32 {
+	let ri = (if r <= 0.0f32 {
+		0.0f32
+	} else if r >= 1.0f32 {
+		255.0f32
+	} else {
+		r * 255.0f32 + 0.5f32
+	}) as U32
+	let gi = (if g <= 0.0f32 {
+		0.0f32
+	} else if g >= 1.0f32 {
+		255.0f32
+	} else {
+		g * 255.0f32 + 0.5f32
+	}) as U32
+	let bi = (if b <= 0.0f32 {
+		0.0f32
+	} else if b >= 1.0f32 {
+		255.0f32
+	} else {
+		b * 255.0f32 + 0.5f32
+	}) as U32
+	let ai = (if a <= 0.0f32 {
+		0.0f32
+	} else if a >= 1.0f32 {
+		255.0f32
+	} else {
+		a * 255.0f32 + 0.5f32
+	}) as U32
+	(ri << 24u32) | (gi << 16u32) | (bi << 8u32) | ai
+}
+
+/// Column-major `Mat4` flattened to `F32` row-dot coefficients for fast shadow projection.
+pub struct PreparedShadowMatF32 {
+	pub m00: F32
+	pub m01: F32
+	pub m02: F32
+	pub m03: F32
+	pub m10: F32
+	pub m11: F32
+	pub m12: F32
+	pub m13: F32
+	pub m20: F32
+	pub m21: F32
+	pub m22: F32
+	pub m23: F32
+	pub isOrtho: Bool
+	pub valid: Bool
+}
+
+def PreparedShadowMatF32 {
+	pub fun Invalid() -> PreparedShadowMatF32 {
+		PreparedShadowMatF32{
+			m00: 1.0f32
+			m01: 0.0f32
+			m02: 0.0f32
+			m03: 0.0f32
+			m10: 0.0f32
+			m11: 1.0f32
+			m12: 0.0f32
+			m13: 0.0f32
+			m20: 0.0f32
+			m21: 0.0f32
+			m22: 1.0f32
+			m23: 0.0f32
+			isOrtho: true
+			valid: false
+		}
+	}
+
+	pub fun FromMat4(m: vecmath.Mat4) -> PreparedShadowMatF32 {
+		let wSum = math.Abs(m.m[3]) + math.Abs(m.m[7]) + math.Abs(m.m[11]) + math.Abs(m.m[15] - 1.0)
+		PreparedShadowMatF32{
+			m00: m.m[0] as F32
+			m01: m.m[4] as F32
+			m02: m.m[8] as F32
+			m03: m.m[12] as F32
+			m10: m.m[1] as F32
+			m11: m.m[5] as F32
+			m12: m.m[9] as F32
+			m13: m.m[13] as F32
+			m20: m.m[2] as F32
+			m21: m.m[6] as F32
+			m22: m.m[10] as F32
+			m23: m.m[14] as F32
+			isOrtho: wSum < 1e-6
+			valid: true
+		}
+	}
+}
+
+/// Reusable per-frame pre-unpacked lights, ambient color, and fog state (zero steady-state allocs).
+pub struct PreparedFrameLights {
+	pub ambientR: F32
+	pub ambientG: F32
+	pub ambientB: F32
+	// Fog: 0=None, 1=Linear, 2=Exponential
+	pub fogKind: I32
+	pub fogStart: F32
+	pub fogInvSpan: F32
+	pub fogDensity: F32
+	pub fogR: F32
+	pub fogG: F32
+	pub fogB: F32
+	// Primary directional light fast scalar slot (avoids loop/indexing for 1-sun scenes)
+	pub hasDir0: Bool
+	pub dir0Lx: F32
+	pub dir0Ly: F32
+	pub dir0Lz: F32
+	pub dir0R: F32
+	pub dir0G: F32
+	pub dir0B: F32
+	pub dir0CastShadow: Bool
+	// All directional lights (SoA)
+	pub dirCount: I64
+	pub dirLx: List[F32]
+	pub dirLy: List[F32]
+	pub dirLz: List[F32]
+	pub dirR: List[F32]
+	pub dirG: List[F32]
+	pub dirB: List[F32]
+	pub dirCastShadow: List[Bool]
+	// Point lights (SoA)
+	pub ptCount: I64
+	pub ptPx: List[F32]
+	pub ptPy: List[F32]
+	pub ptPz: List[F32]
+	pub ptR: List[F32]
+	pub ptG: List[F32]
+	pub ptB: List[F32]
+	pub ptRange: List[F32]
+	pub ptRangeSq: List[F32]
+	pub ptInvRange: List[F32]
+	// All hemisphere lights folded into a single linear function of ny: gnd + diff * (ny*0.5+0.5)
+	pub hasHemi: Bool
+	pub hemiGndR: F32
+	pub hemiGndG: F32
+	pub hemiGndB: F32
+	pub hemiDiffR: F32
+	pub hemiDiffG: F32
+	pub hemiDiffB: F32
+}
+
+def PreparedFrameLights {
+	pub fun New() -> PreparedFrameLights {
+		PreparedFrameLights{
+			ambientR: 0.0f32
+			ambientG: 0.0f32
+			ambientB: 0.0f32
+			fogKind: 0i32
+			fogStart: 0.0f32
+			fogInvSpan: 0.0f32
+			fogDensity: 0.0f32
+			fogR: 0.0f32
+			fogG: 0.0f32
+			fogB: 0.0f32
+			hasDir0: false
+			dir0Lx: 0.0f32
+			dir0Ly: 1.0f32
+			dir0Lz: 0.0f32
+			dir0R: 0.0f32
+			dir0G: 0.0f32
+			dir0B: 0.0f32
+			dir0CastShadow: false
+			dirCount: 0
+			dirLx: []
+			dirLy: []
+			dirLz: []
+			dirR: []
+			dirG: []
+			dirB: []
+			dirCastShadow: []
+			ptCount: 0
+			ptPx: []
+			ptPy: []
+			ptPz: []
+			ptR: []
+			ptG: []
+			ptB: []
+			ptRange: []
+			ptRangeSq: []
+			ptInvRange: []
+			hasHemi: false
+			hemiGndR: 0.0f32
+			hemiGndG: 0.0f32
+			hemiGndB: 0.0f32
+			hemiDiffR: 0.0f32
+			hemiDiffG: 0.0f32
+			hemiDiffB: 0.0f32
+		}
+	}
+
+	pub fun UpdateFromScene(var self, scene: Scene3d, enableFog: Bool) {
+		self.ambientR = scene.ambientColor.x as F32
+		self.ambientG = scene.ambientColor.y as F32
+		self.ambientB = scene.ambientColor.z as F32
+
+		self.fogKind = 0i32
+		self.fogStart = 0.0f32
+		self.fogInvSpan = 0.0f32
+		self.fogDensity = 0.0f32
+		self.fogR = scene.fog.color.x as F32
+		self.fogG = scene.fog.color.y as F32
+		self.fogB = scene.fog.color.z as F32
+		if enableFog {
+			match scene.fog.mode {
+				.None => {}
+				.Linear{ start: st; end: en } => {
+					if en > st {
+						self.fogKind = 1i32
+						self.fogStart = st
+						self.fogInvSpan = 1.0f32 / (en - st)
+					}
+				}
+				.Exponential{ density: den } => {
+					self.fogKind = 2i32
+					self.fogDensity = den
+				}
+			}
+		}
+
+		self.hasDir0 = false
+		self.dir0CastShadow = false
+		self.dirCount = 0
+		self.dirLx.Clear()
+		self.dirLy.Clear()
+		self.dirLz.Clear()
+		self.dirR.Clear()
+		self.dirG.Clear()
+		self.dirB.Clear()
+		self.dirCastShadow.Clear()
+
+		self.ptCount = 0
+		self.ptPx.Clear()
+		self.ptPy.Clear()
+		self.ptPz.Clear()
+		self.ptR.Clear()
+		self.ptG.Clear()
+		self.ptB.Clear()
+		self.ptRange.Clear()
+		self.ptRangeSq.Clear()
+		self.ptInvRange.Clear()
+
+		self.hasHemi = false
+		self.hemiGndR = 0.0f32
+		self.hemiGndG = 0.0f32
+		self.hemiGndB = 0.0f32
+		self.hemiDiffR = 0.0f32
+		self.hemiDiffG = 0.0f32
+		self.hemiDiffB = 0.0f32
+
+		var li: I64 = 0
+		for li < scene.lights.Len() {
+			match scene.lights[li] {
+				.Directional{ direction: d; color: lc; intensity: inten; castShadow: cs } => {
+					let dl = d.Normalize()
+					let lx = -(dl.x as F32)
+					let ly = -(dl.y as F32)
+					let lz = -(dl.z as F32)
+					let lr = lc.x as F32 * inten
+					let lg = lc.y as F32 * inten
+					let lb = lc.z as F32 * inten
+					if !self.hasDir0 {
+						self.hasDir0 = true
+						self.dir0Lx = lx
+						self.dir0Ly = ly
+						self.dir0Lz = lz
+						self.dir0R = lr
+						self.dir0G = lg
+						self.dir0B = lb
+						self.dir0CastShadow = cs
+					}
+					self.dirLx.Push(lx)
+					self.dirLy.Push(ly)
+					self.dirLz.Push(lz)
+					self.dirR.Push(lr)
+					self.dirG.Push(lg)
+					self.dirB.Push(lb)
+					self.dirCastShadow.Push(cs)
+					self.dirCount += 1
+				}
+				.Point{ position: lp; color: lc; intensity: inten; range: rng } => {
+					self.ptPx.Push(lp.x as F32)
+					self.ptPy.Push(lp.y as F32)
+					self.ptPz.Push(lp.z as F32)
+					self.ptR.Push(lc.x as F32 * inten)
+					self.ptG.Push(lc.y as F32 * inten)
+					self.ptB.Push(lc.z as F32 * inten)
+					self.ptRange.Push(rng)
+					self.ptRangeSq.Push(if rng > 0.0f32 { rng * rng } else { 0.0f32 })
+					self.ptInvRange.Push(if rng > 0.0f32 { 1.0f32 / rng } else { 0.0f32 })
+					self.ptCount += 1
+				}
+				.Hemisphere{ skyColor: sky; groundColor: gnd; intensity: inten } => {
+					self.hasHemi = true
+					self.hemiGndR += gnd.x as F32 * inten
+					self.hemiGndG += gnd.y as F32 * inten
+					self.hemiGndB += gnd.z as F32 * inten
+					self.hemiDiffR += (sky.x - gnd.x) as F32 * inten
+					self.hemiDiffG += (sky.y - gnd.y) as F32 * inten
+					self.hemiDiffB += (sky.z - gnd.z) as F32 * inten
+				}
+			}
+			li += 1
+		}
+	}
+
+	pub fun HasAnyShadowCaster(self) -> Bool {
+		if self.dir0CastShadow {
+			return true
+		}
+		var i: I64 = 1
+		for i < self.dirCount {
+			if self.dirCastShadow[i] {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+}
+
+/// Pre-unpacked per-draw-call material and base-color texture metadata.
+pub struct PreparedMaterial {
+	// 0=Unlit, 1=BlinnPhong, 2=PbrLite
+	pub kind: I32
+	pub br: F32
+	pub bg: F32
+	pub bb: F32
+	pub ba: F32
+	pub sr: F32
+	pub sg: F32
+	pub sb: F32
+	pub shininess: F32
+	pub shininessInt: I64
+	pub hasSpecular: Bool
+	pub metal: F32
+	pub rough: F32
+	pub alpha2: F32
+	pub alpha2Minus1: F32
+	pub kdBase: F32
+	pub kSmith: F32
+	pub oneMinusKSmith: F32
+	pub ambientFactor: F32
+	pub f0r: F32
+	pub f0g: F32
+	pub f0b: F32
+	pub oneMinusF0r: F32
+	pub oneMinusF0g: F32
+	pub oneMinusF0b: F32
+	pub texIndex: I64
+	pub hasTexture: Bool
+	pub texW: I64
+	pub texH: I64
+	pub texWf: F32
+	pub texHf: F32
+	pub texWm1f: F32
+	pub texHm1f: F32
+	pub texRepeat: Bool
+	pub texBilinear: Bool
+}
+
+def PreparedMaterial {
+	pub fun FromMaterial(mat: Material3d, textures: List[Texture3d], enableBilinear: Bool) -> PreparedMaterial {
+		var kind: I32 = 0i32
+		var br: F32 = 1.0f32
+		var bg: F32 = 1.0f32
+		var bb: F32 = 1.0f32
+		var ba: F32 = 1.0f32
+		var sr: F32 = 0.0f32
+		var sg: F32 = 0.0f32
+		var sb: F32 = 0.0f32
+		var shininess: F32 = 1.0f32
+		var metal: F32 = 0.0f32
+		var rough: F32 = 1.0f32
+		var texIdx: I32 = -1i32
+		match mat {
+			.Unlit{ color: col; baseColorTexture: ti } => {
+				kind = 0i32
+				br = col.x as F32
+				bg = col.y as F32
+				bb = col.z as F32
+				ba = col.w as F32
+				texIdx = ti
+			}
+			.BlinnPhong{ baseColor: col; specularColor: specCol; shininess: sh; baseColorTexture: ti } => {
+				kind = 1i32
+				br = col.x as F32
+				bg = col.y as F32
+				bb = col.z as F32
+				ba = col.w as F32
+				sr = specCol.x as F32
+				sg = specCol.y as F32
+				sb = specCol.z as F32
+				shininess = if sh > 1.0f32 { sh } else { 1.0f32 }
+				texIdx = ti
+			}
+			.PbrLite{ baseColor: col; metallic: metIn; roughness: roughIn; baseColorTexture: ti } => {
+				kind = 2i32
+				br = col.x as F32
+				bg = col.y as F32
+				bb = col.z as F32
+				ba = col.w as F32
+				metal = ClampF32(metIn, 0.0f32, 1.0f32)
+				rough = ClampF32(roughIn, 0.045f32, 1.0f32)
+				texIdx = ti
+			}
+		}
+		let a = rough * rough
+		let a2 = a * a
+		let kdBase = 1.0f32 - metal
+		let r1 = rough + 1.0f32
+		let kSmith = r1 * r1 * 0.125f32
+		let f0r = 0.04f32 + (br - 0.04f32) * metal
+		let f0g = 0.04f32 + (bg - 0.04f32) * metal
+		let f0b = 0.04f32 + (bb - 0.04f32) * metal
+		let ambFac = if kind == 2i32 {
+			0.35f32 + 0.65f32 * kdBase
+		} else {
+			1.0f32
+		}
+
+		var hasTex = false
+		var tIndex: I64 = -1
+		var tw: I64 = 0
+		var th: I64 = 0
+		var twf: F32 = 0.0f32
+		var thf: F32 = 0.0f32
+		var twm1f: F32 = 0.0f32
+		var thm1f: F32 = 0.0f32
+		var trep = false
+		var tbil = false
+		if texIdx >= 0 && texIdx as I64 < textures.Len() {
+			let tex = textures[texIdx as I64]
+			if tex.width > 0 && tex.height > 0 && tex.pixels.Len() >= tex.width * tex.height {
+				hasTex = true
+				tIndex = texIdx as I64
+				tw = tex.width
+				th = tex.height
+				twf = tw as F32
+				thf = th as F32
+				twm1f = (tw - 1) as F32
+				thm1f = (th - 1) as F32
+				trep = tex.repeatWrap
+				tbil = enableBilinear && tex.linearFilter && !(tw == 1 && th == 1)
+			}
+		}
+
+		let shIntCandidate = (shininess + 0.5f32) as I64
+		let shininessInt = if shIntCandidate >= 1 && shIntCandidate <= 256 &&
+				math.Abs((shininess - shIntCandidate as F32) as F64) < 1e-4 {
+			shIntCandidate
+		} else {
+			-1
+		}
+
+		PreparedMaterial{
+			kind: kind
+			br: br
+			bg: bg
+			bb: bb
+			ba: ba
+			sr: sr
+			sg: sg
+			sb: sb
+			shininess: shininess
+			shininessInt: shininessInt
+			hasSpecular: sr > 0.0f32 || sg > 0.0f32 || sb > 0.0f32
+			metal: metal
+			rough: rough
+			alpha2: a2
+			alpha2Minus1: a2 - 1.0f32
+			kdBase: kdBase
+			kSmith: kSmith
+			oneMinusKSmith: 1.0f32 - kSmith
+			ambientFactor: ambFac
+			f0r: f0r
+			f0g: f0g
+			f0b: f0b
+			oneMinusF0r: 1.0f32 - f0r
+			oneMinusF0g: 1.0f32 - f0g
+			oneMinusF0b: 1.0f32 - f0b
+			texIndex: tIndex
+			hasTexture: hasTex
+			texW: tw
+			texH: th
+			texWf: twf
+			texHf: thf
+			texWm1f: twm1f
+			texHm1f: thm1f
+			texRepeat: trep
+			texBilinear: tbil
+		}
+	}
+}

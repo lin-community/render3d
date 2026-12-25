@@ -1,0 +1,221 @@
+//! Per-mesh clip-bypass triangle dispatch with early backface and screen-bounds culling.
+
+def SoftRenderer3d {
+	fun DrawPreparedMesh(
+		var self,
+		mesh: Mesh3d,
+		triCount: I64,
+		hasUvs: Bool,
+		zNearEps: F32,
+		var clipped: Array[ClipVert, 8],
+		ctx: ^DrawShaderCtx,
+		dPtr: *F32,
+		sPtr: *F32,
+		bPtr: *U32,
+		texPtr: *U32,
+		var prepMat: PreparedMaterial,
+		camX: F32,
+		camY: F32,
+		camZ: F32
+	) {
+		let idxList = mesh.indices
+		let cxL = self.clipX
+		let cyL = self.clipY
+		let czL = self.clipZ
+		let cwL = self.clipW
+		let wxL = self.worldX
+		let wyL = self.worldY
+		let wzL = self.worldZ
+		let nxL = self.normX
+		let nyL = self.normY
+		let nzL = self.normZ
+		let uvL = mesh.uvs
+		let wf = ctx.w as F32
+		let hf = ctx.h as F32
+		let wfHalf = ctx.wfHalf
+		let hfHalf = ctx.hfHalf
+		let cullBack = ctx.enableBackfaceCull && !ctx.doubleSided
+		let maxTris = self.config.maxTrianglesPerFrame
+		fixed (idxList, cxL, cyL, czL, cwL, wxL, wyL, wzL, nxL, nyL, nzL, uvL) {
+			// SAFETY: pinned lists cover all triangle vertex indices (validated in Mesh3d.Create).
+			unsafe {
+				let idxPtr = idxList.AsPtr()
+				let cxPtr = cxL.AsPtr()
+				let cyPtr = cyL.AsPtr()
+				let czPtr = czL.AsPtr()
+				let cwPtr = cwL.AsPtr()
+				let wxPtr = wxL.AsPtr()
+				let wyPtr = wyL.AsPtr()
+				let wzPtr = wzL.AsPtr()
+				let nxPtr = nxL.AsPtr()
+				let nyPtr = nyL.AsPtr()
+				let nzPtr = nzL.AsPtr()
+				let uvPtr = uvL.AsPtr()
+				var ti: I64 = 0
+				for ti < triCount {
+					if self.lastTrianglesRendered >= maxTris {
+						return
+					}
+					let b = ti * 3
+					let i0 = idxPtr[b] as I64
+					let i1 = idxPtr[b + 1] as I64
+					let i2 = idxPtr[b + 2] as I64
+					let cw0 = cwPtr[i0]
+					let cw1 = cwPtr[i1]
+					let cw2 = cwPtr[i2]
+					if cw0 < zNearEps && cw1 < zNearEps && cw2 < zNearEps {
+						ti += 1
+						continue
+					}
+					let cz0 = czPtr[i0]
+					let cz1 = czPtr[i1]
+					let cz2 = czPtr[i2]
+					if cz0 < 0.0f32 && cz1 < 0.0f32 && cz2 < 0.0f32 {
+						ti += 1
+						continue
+					}
+					if cw0 >= zNearEps && cw1 >= zNearEps && cw2 >= zNearEps &&
+							cz0 >= 0.0f32 && cz1 >= 0.0f32 && cz2 >= 0.0f32 {
+						let invW0 = 1.0f32 / cw0
+						let invW1 = 1.0f32 / cw1
+						let invW2 = 1.0f32 / cw2
+						let sx0 = cxPtr[i0] * invW0 * wfHalf + wfHalf
+						let sy0 = hfHalf - cyPtr[i0] * invW0 * hfHalf
+						let sx1 = cxPtr[i1] * invW1 * wfHalf + wfHalf
+						let sy1 = hfHalf - cyPtr[i1] * invW1 * hfHalf
+						let sx2 = cxPtr[i2] * invW2 * wfHalf + wfHalf
+						let sy2 = hfHalf - cyPtr[i2] * invW2 * hfHalf
+						let sa = EdgeFn(sx0, sy0, sx1, sy1, sx2, sy2)
+						if (sa > -1e-5f32 && sa < 1e-5f32) || (cullBack && sa < 0.0f32) {
+							ti += 1
+							continue
+						}
+						if Max3F32(sx0, sx1, sx2) < 0.0f32 || Min3F32(sx0, sx1, sx2) >= wf ||
+								Max3F32(sy0, sy1, sy2) < 0.0f32 || Min3F32(sy0, sy1, sy2) >= hf {
+							ti += 1
+							continue
+						}
+						let u0 = if hasUvs { uvPtr[i0 * 2] } else { 0.0f32 }
+						let v0 = if hasUvs { uvPtr[i0 * 2 + 1] } else { 0.0f32 }
+						let u1 = if hasUvs { uvPtr[i1 * 2] } else { 0.0f32 }
+						let v1 = if hasUvs { uvPtr[i1 * 2 + 1] } else { 0.0f32 }
+						let u2 = if hasUvs { uvPtr[i2 * 2] } else { 0.0f32 }
+						let v2 = if hasUvs { uvPtr[i2 * 2 + 1] } else { 0.0f32 }
+						self.RasterizeColorTriangleCtx(
+							ctx,
+							dPtr,
+							sPtr,
+							bPtr,
+							texPtr,
+							var prepMat,
+							var self.frameLights,
+							camX,
+							camY,
+							camZ,
+							sx0,
+							sy0,
+							cz0,
+							invW0,
+							wxPtr[i0],
+							wyPtr[i0],
+							wzPtr[i0],
+							nxPtr[i0],
+							nyPtr[i0],
+							nzPtr[i0],
+							u0,
+							v0,
+							sx1,
+							sy1,
+							cz1,
+							invW1,
+							wxPtr[i1],
+							wyPtr[i1],
+							wzPtr[i1],
+							nxPtr[i1],
+							nyPtr[i1],
+							nzPtr[i1],
+							u1,
+							v1,
+							sx2,
+							sy2,
+							cz2,
+							invW2,
+							wxPtr[i2],
+							wyPtr[i2],
+							wzPtr[i2],
+							nxPtr[i2],
+							nyPtr[i2],
+							nzPtr[i2],
+							u2,
+							v2
+						)
+					} else {
+						let v0 = self.LoadClipVert(mesh, i0, hasUvs)
+						let v1 = self.LoadClipVert(mesh, i1, hasUvs)
+						let v2 = self.LoadClipVert(mesh, i2, hasUvs)
+						let nc = ClipTriangleNearZO(v0, v1, v2, zNearEps, var clipped)
+						var k: I64 = 1
+						for k + 1 < nc {
+							let a = clipped[0]
+							let bV = clipped[k]
+							let cV = clipped[k + 1]
+							let invW0 = 1.0f32 / a.cw
+							let invW1 = 1.0f32 / bV.cw
+							let invW2 = 1.0f32 / cV.cw
+							self.RasterizeColorTriangleCtx(
+								ctx,
+								dPtr,
+								sPtr,
+								bPtr,
+								texPtr,
+								var prepMat,
+								var self.frameLights,
+								camX,
+								camY,
+								camZ,
+								a.cx * invW0 * wfHalf + wfHalf,
+								hfHalf - a.cy * invW0 * hfHalf,
+								a.cz,
+								invW0,
+								a.wx,
+								a.wy,
+								a.wz,
+								a.nx,
+								a.ny,
+								a.nz,
+								a.u,
+								a.v,
+								bV.cx * invW1 * wfHalf + wfHalf,
+								hfHalf - bV.cy * invW1 * hfHalf,
+								bV.cz,
+								invW1,
+								bV.wx,
+								bV.wy,
+								bV.wz,
+								bV.nx,
+								bV.ny,
+								bV.nz,
+								bV.u,
+								bV.v,
+								cV.cx * invW2 * wfHalf + wfHalf,
+								hfHalf - cV.cy * invW2 * hfHalf,
+								cV.cz,
+								invW2,
+								cV.wx,
+								cV.wy,
+								cV.wz,
+								cV.nx,
+								cV.ny,
+								cV.nz,
+								cV.u,
+								cV.v
+							)
+							k += 1
+						}
+					}
+					ti += 1
+				}
+			}
+		}
+	}
+}

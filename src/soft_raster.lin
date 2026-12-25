@@ -1,8 +1,5 @@
-//! 2x2 Quad half-space software rasterizer (`SoftRenderer3d`) with Top-Left fill rule,
-//! Sutherland-Hodgman near clipping, Early-Z, perspective-correct interpolation,
-//! 1-level directional shadow map, and reusable SoA scratch buffers.
+//! Software renderer (`SoftRenderer3d`) state, vertex preparation, and frame orchestration.
 
-import core.math
 import draw2d
 import vecmath
 
@@ -28,6 +25,8 @@ pub struct SoftRenderer3d {
 	depthBuf: List[F32]
 	shadowBuf: List[F32]
 	renderList: RenderList
+	frameLights: PreparedFrameLights
+	drawCtx: ^DrawShaderCtx
 	// SoA vertex scratch reused across draw calls
 	srcX: List[F32]
 	srcY: List[F32]
@@ -80,6 +79,8 @@ def SoftRenderer3d {
 			depthBuf: depthBuf
 			shadowBuf: shadowBuf
 			renderList: RenderList.New()
+			frameLights: PreparedFrameLights.New()
+			drawCtx: NewDrawShaderCtx()
 			srcX: []
 			srcY: []
 			srcZ: []
@@ -232,233 +233,21 @@ def SoftRenderer3d {
 		}
 	}
 
-	fun RasterizeColorTriangle(
-		var self,
-		v0In: ClipVert,
-		v1In: ClipVert,
-		v2In: ClipVert,
-		mat: Material3d,
-		scene: Scene3d,
-		camPos: vecmath.Vec3,
-		doubleSided: Bool,
-		transparent: Bool,
-		receiveShadow: Bool,
-		hasShadow: Bool,
-		lightViewProj: vecmath.Mat4,
-		var target: draw2d.SurfaceRgba
-	) {
-		let w = self.width
-		let h = self.height
-		let wf = w as F32
-		let hf = h as F32
-
-		let invW0i = 1.0f32 / v0In.cw
-		let invW1i = 1.0f32 / v1In.cw
-		let invW2i = 1.0f32 / v2In.cw
-		let sx0 = (v0In.cx * invW0i * 0.5f32 + 0.5f32) * wf
-		let sy0 = (0.5f32 - v0In.cy * invW0i * 0.5f32) * hf
-		let sx1 = (v1In.cx * invW1i * 0.5f32 + 0.5f32) * wf
-		let sy1 = (0.5f32 - v1In.cy * invW1i * 0.5f32) * hf
-		let sx2 = (v2In.cx * invW2i * 0.5f32 + 0.5f32) * wf
-		let sy2 = (0.5f32 - v2In.cy * invW2i * 0.5f32) * hf
-
-		// Screen Y points down: CCW front faces have positive signedArea with EdgeFn.
-		let signedArea = EdgeFn(sx0, sy0, sx1, sy1, sx2, sy2)
-		if signedArea > -1e-5f32 && signedArea < 1e-5f32 {
-			return
+	fun LoadShadowVert(self, idx: I64) -> ClipVert {
+		ClipVert{
+			cx: self.clipX[idx]
+			cy: self.clipY[idx]
+			cz: self.clipZ[idx]
+			cw: self.clipW[idx]
+			wx: 0.0f32
+			wy: 0.0f32
+			wz: 0.0f32
+			nx: 0.0f32
+			ny: 1.0f32
+			nz: 0.0f32
+			u: 0.0f32
+			v: 0.0f32
 		}
-		var a = v0In
-		var ax = sx0
-		var ay = sy0
-		var invWa = invW0i
-		var b = v1In
-		var bx = sx1
-		var by = sy1
-		var invWb = invW1i
-		var c = v2In
-		var cx = sx2
-		var cy = sy2
-		var invWc = invW2i
-		let isBackface = signedArea < 0.0f32
-		if isBackface {
-			if self.config.enableBackfaceCull && !doubleSided {
-				return
-			}
-			// Swap b & c so inside pixels always satisfy E >= 0
-			let tv = b
-			b = c
-			c = tv
-			let tx = bx
-			bx = cx
-			cx = tx
-			let ty = by
-			by = cy
-			cy = ty
-			let tw = invWb
-			invWb = invWc
-			invWc = tw
-		}
-		let area = EdgeFn(ax, ay, bx, by, cx, cy)
-		if area <= 1e-5f32 {
-			return
-		}
-		let invArea = 1.0f32 / area
-
-		let az = a.cz * invWa
-		let bz = b.cz * invWb
-		let cz = c.cz * invWc
-		let nSign: F32 = if isBackface && doubleSided {
-			-1.0f32
-		} else {
-			1.0f32
-		}
-
-		// Top-Left fill rule tie-breaker (zero cracks, zero double-shading on shared edges)
-		let tl0 = IsTopLeftEdge(bx, by, cx, cy)
-		let tl1 = IsTopLeftEdge(cx, cy, ax, ay)
-		let tl2 = IsTopLeftEdge(ax, ay, bx, by)
-
-		// Pre-divide attributes by W for perspective-correct interpolation
-		let awx = a.wx * invWa
-		let awy = a.wy * invWa
-		let awz = a.wz * invWa
-		let bwx = b.wx * invWb
-		let bwy = b.wy * invWb
-		let bwz = b.wz * invWb
-		let cwx = c.wx * invWc
-		let cwy = c.wy * invWc
-		let cwz = c.wz * invWc
-		let anx = a.nx * nSign * invWa
-		let any = a.ny * nSign * invWa
-		let anz = a.nz * nSign * invWa
-		let bnx = b.nx * nSign * invWb
-		let bny = b.ny * nSign * invWb
-		let bnz = b.nz * nSign * invWb
-		let cnx = c.nx * nSign * invWc
-		let cny = c.ny * nSign * invWc
-		let cnz = c.nz * nSign * invWc
-		let au = a.u * invWa
-		let av = a.v * invWa
-		let bu = b.u * invWb
-		let bv = b.v * invWb
-		let cu = c.u * invWc
-		let cv = c.v * invWc
-
-		let minXi = math.ClampI64(math.Floor(math.Min(ax as F64, math.Min(bx as F64, cx as F64))) as I64, 0, w - 1)
-		let maxXi = math.ClampI64(math.Ceil(math.Max(ax as F64, math.Max(bx as F64, cx as F64))) as I64, 0, w - 1)
-		let minYi = math.ClampI64(math.Floor(math.Min(ay as F64, math.Min(by as F64, cy as F64))) as I64, 0, h - 1)
-		let maxYi = math.ClampI64(math.Ceil(math.Max(ay as F64, math.Max(by as F64, cy as F64))) as I64, 0, h - 1)
-
-		let qMinX = minXi & ~1
-		let qMinY = minYi & ~1
-
-		let e0Dx = cy - by
-		let e0Dy = bx - cx
-		let e1Dx = ay - cy
-		let e1Dy = cx - ax
-		let e2Dx = by - ay
-		let e2Dy = ax - bx
-
-		let stride = target.Stride()
-		let bufPtr = target.Buffer().AsPtr()
-		let shadowSize = self.config.shadowMapSize
-
-		var qy = qMinY
-		for qy <= maxYi {
-			let py0 = qy as F32 + 0.5f32
-			let pxStart = qMinX as F32 + 0.5f32
-			var rowE0 = EdgeFn(bx, by, cx, cy, pxStart, py0)
-			var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, py0)
-			var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, py0)
-			var qx = qMinX
-			for qx <= maxXi {
-				// 2x2 quad loop
-				var dy: I64 = 0
-				for dy < 2 {
-					let y = qy + dy
-					if y >= minYi && y <= maxYi {
-						let dyf = dy as F32
-						let rowOff = y * w
-						let dstRow = y * stride
-						var dx: I64 = 0
-						for dx < 2 {
-							let x = qx + dx
-							if x >= minXi && x <= maxXi {
-								let dxf = dx as F32
-								let w0 = rowE0 + e0Dx * dxf + e0Dy * dyf
-								let w1 = rowE1 + e1Dx * dxf + e1Dy * dyf
-								let w2 = rowE2 + e2Dx * dxf + e2Dy * dyf
-								let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
-								let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
-								let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
-								if in0 && in1 && in2 {
-									let l0 = w0 * invArea
-									let l1 = w1 * invArea
-									let l2 = w2 * invArea
-									let z = l0 * az + l1 * bz + l2 * cz
-									let dIdx = rowOff + x
-									if z >= 0.0f32 && z <= 1.0f32 && z < self.depthBuf[dIdx] {
-										let invWp = l0 * invWa + l1 * invWb + l2 * invWc
-										if invWp > 1e-12f32 {
-											let wp = 1.0f32 / invWp
-											let wx = (l0 * awx + l1 * bwx + l2 * cwx) * wp
-											let wy = (l0 * awy + l1 * bwy + l2 * cwy) * wp
-											let wz = (l0 * awz + l1 * bwz + l2 * cwz) * wp
-											let nx = (l0 * anx + l1 * bnx + l2 * cnx) * wp
-											let ny = (l0 * any + l1 * bny + l2 * cny) * wp
-											let nz = (l0 * anz + l1 * bnz + l2 * cnz) * wp
-											let uu = (l0 * au + l1 * bu + l2 * cu) * wp
-											let vv = (l0 * av + l1 * bv + l2 * cv) * wp
-											let shaded = ShadeFragment(
-												mat,
-												scene,
-												camPos,
-												wx,
-												wy,
-												wz,
-												nx,
-												ny,
-												nz,
-												uu,
-												vv,
-												receiveShadow,
-												hasShadow,
-												self.shadowBuf,
-												shadowSize,
-												lightViewProj,
-												self.config.shadowBias,
-												self.config.shadowPcf3x3,
-												self.config.enableFog,
-												self.config.enableBilinear
-											)
-											// SAFETY: x in [0, w), y in [0, h), validated against target.Width()/Height()/Stride() in RenderScene.
-											unsafe {
-												if transparent {
-													let pIdx = dstRow + x
-													bufPtr[pIdx] = draw2d.AlphaBlendRgba(bufPtr[pIdx], shaded)
-												} else {
-													bufPtr[dstRow + x] = shaded
-													self.depthBuf.Set(dIdx, z)
-												}
-											}
-											self.lastPixelsShaded += 1
-										}
-									}
-								}
-							}
-							dx += 1
-						}
-					}
-					dy += 1
-				}
-				rowE0 += e0Dx * 2.0f32
-				rowE1 += e1Dx * 2.0f32
-				rowE2 += e2Dx * 2.0f32
-				qx += 2
-			}
-			qy += 2
-		}
-		self.lastTrianglesRendered += 1
 	}
 
 	/// Renders `scene` from `camera` into caller-owned `target` (`RGBA8888`, `0xRRGGBBAA`).
@@ -478,48 +267,115 @@ def SoftRenderer3d {
 		self.lastPixelsShaded = 0
 		self.ClearBuffers(scene.clearColor, var target)
 		scene.CollectRenderList(camera, true, var self.renderList)
+		self.frameLights.UpdateFromScene(scene, self.config.enableFog)
 
 		let zNearEps: F32 = 1e-4f32
 		let defaultMat = Material3d.DefaultUnlit(vecmath.Vec4.New(0.9, 0.9, 0.95, 1.0))
 
-		// 1. Optional directional shadow depth pass
+		// 1. Optional directional shadow depth pass (positions only, clip-bypass fast path)
 		var hasShadow = false
-		var lightVp = vecmath.Mat4.Identity()
+		var shadowMat = PreparedShadowMatF32.Invalid()
 		var clipped = EmptyClipArray()
-		if self.config.enableShadows && self.config.shadowMapSize > 0 {
+		let sSize = self.config.shadowMapSize
+		let sSizeF = sSize as F32
+		if self.config.enableShadows && sSize > 0 {
 			match FindShadowLight(scene) {
 				.Some(lDir) => {
 					hasShadow = true
-					lightVp = BuildShadowViewProj(lDir, scene)
-					let sSize = self.config.shadowMapSize
+					let lightVp = BuildShadowViewProj(lDir, scene)
+					shadowMat = PreparedShadowMatF32.FromMat4(lightVp)
 					ResizeListF32(var self.shadowBuf, sSize * sSize)
 					ClearF32BufferSimd(var self.shadowBuf, sSize * sSize, 1.0f32)
-					var ci: I64 = 0
-					for ci < self.renderList.opaque.Len() {
-						let call = self.renderList.opaque[ci]
-						if !call.castShadow {
-							ci += 1
-							continue
-						}
-						let mesh = scene.meshes[call.meshIndex as I64]
-						let mvp = lightVp.Mul(call.modelMatrix)
-						self.PrepareMeshScratch(mesh, mvp, call.modelMatrix, call.normalMatrix)
-						let hasUvs = mesh.uvs.Len() == mesh.VertexCount() * 2
-						let triCount = mesh.TriangleCount()
-						var ti: I64 = 0
-						for ti < triCount {
-							let v0 = self.LoadClipVert(mesh, mesh.indices[ti * 3] as I64, hasUvs)
-							let v1 = self.LoadClipVert(mesh, mesh.indices[ti * 3 + 1] as I64, hasUvs)
-							let v2 = self.LoadClipVert(mesh, mesh.indices[ti * 3 + 2] as I64, hasUvs)
-							let nc = ClipTriangleNearZO(v0, v1, v2, zNearEps, var clipped)
-							var k: I64 = 1
-							for k + 1 < nc {
-								self.RasterizeDepthTriangle(clipped[0], clipped[k], clipped[k + 1], sSize)
-								k += 1
+					let sBuf = self.shadowBuf
+					fixed (sBuf) {
+						// SAFETY: sBuf is pinned and sized >= sSize * sSize.
+						let sPtr = unsafe { sBuf.AsPtr() }
+						var ci: I64 = 0
+						for ci < self.renderList.opaque.Len() {
+							let call = self.renderList.opaque[ci]
+							if !call.castShadow {
+								ci += 1
+								continue
 							}
-							ti += 1
+							let mesh = scene.meshes[call.meshIndex as I64]
+							let mvp = lightVp.Mul(call.modelMatrix)
+							self.PrepareShadowPositionsOnly(mesh, mvp)
+							let triCount = mesh.TriangleCount()
+							let idxList = mesh.indices
+							let cxL = self.clipX
+							let cyL = self.clipY
+							let czL = self.clipZ
+							let cwL = self.clipW
+							fixed (idxList, cxL, cyL, czL, cwL) {
+								// SAFETY: pinned lists cover all triangle vertex indices (validated in Mesh3d.Create).
+								unsafe {
+									let idxPtr = idxList.AsPtr()
+									let cxPtr = cxL.AsPtr()
+									let cyPtr = cyL.AsPtr()
+									let czPtr = czL.AsPtr()
+									let cwPtr = cwL.AsPtr()
+									var ti: I64 = 0
+									for ti < triCount {
+										let b = ti * 3
+										let i0 = idxPtr[b] as I64
+										let i1 = idxPtr[b + 1] as I64
+										let i2 = idxPtr[b + 2] as I64
+										let cw0 = cwPtr[i0]
+										let cw1 = cwPtr[i1]
+										let cw2 = cwPtr[i2]
+										if cw0 < zNearEps && cw1 < zNearEps && cw2 < zNearEps {
+											ti += 1
+											continue
+										}
+										let cz0 = czPtr[i0]
+										let cz1 = czPtr[i1]
+										let cz2 = czPtr[i2]
+										if cz0 < 0.0f32 && cz1 < 0.0f32 && cz2 < 0.0f32 {
+											ti += 1
+											continue
+										}
+										if cw0 >= zNearEps && cw1 >= zNearEps &&
+												cw2 >= zNearEps && cz0 >= 0.0f32 && cz1 >= 0.0f32 &&
+												cz2 >= 0.0f32 {
+											self.RasterizeDepthTriRaw(
+												cxPtr[i0],
+												cyPtr[i0],
+												cz0,
+												cw0,
+												cxPtr[i1],
+												cyPtr[i1],
+												cz1,
+												cw1,
+												cxPtr[i2],
+												cyPtr[i2],
+												cz2,
+												cw2,
+												sSize,
+												sPtr
+											)
+										} else {
+											let v0 = self.LoadShadowVert(i0)
+											let v1 = self.LoadShadowVert(i1)
+											let v2 = self.LoadShadowVert(i2)
+											let nc = ClipTriangleNearZO(v0, v1, v2, zNearEps, var clipped)
+											var k: I64 = 1
+											for k + 1 < nc {
+												self.RasterizeDepthTrianglePtr(
+													clipped[0],
+													clipped[k],
+													clipped[k + 1],
+													sSize,
+													sPtr
+												)
+												k += 1
+											}
+										}
+										ti += 1
+									}
+								}
+							}
+							ci += 1
 						}
-						ci += 1
 					}
 				}
 				.None => {}
@@ -527,63 +383,126 @@ def SoftRenderer3d {
 		}
 
 		// 2. Main color pass (opaque first, then back-to-front transparent)
-
-		var pass: I64 = 0
-		for pass < 2 {
-			let calls = if pass == 0 {
-				self.renderList.opaque
-			} else {
-				self.renderList.transparent
-			}
-			let isTrans = pass == 1
-			var ci: I64 = 0
-			for ci < calls.Len() {
-				if self.lastTrianglesRendered >= self.config.maxTrianglesPerFrame {
-					return .Ok(.())
-				}
-				let call = calls[ci]
-				let mesh = scene.meshes[call.meshIndex as I64]
-				let mat = if call.materialIndex >= 0 && call.materialIndex as I64 < scene.materials.Len() {
-					scene.materials[call.materialIndex as I64]
-				} else {
-					defaultMat
-				}
-				let mvp = self.renderList.viewProjZO.Mul(call.modelMatrix)
-				self.PrepareMeshScratch(mesh, mvp, call.modelMatrix, call.normalMatrix)
-				let hasUvs = mesh.uvs.Len() == mesh.VertexCount() * 2
-				let triCount = mesh.TriangleCount()
-				var ti: I64 = 0
-				for ti < triCount {
-					if self.lastTrianglesRendered >= self.config.maxTrianglesPerFrame {
-						return .Ok(.())
+		let anyShadowCaster = hasShadow && self.frameLights.HasAnyShadowCaster()
+		let camX = camera.eye.x as F32
+		let camY = camera.eye.y as F32
+		let camZ = camera.eye.z as F32
+		let stride = target.Stride()
+		let bufPtr = target.Buffer().AsPtr()
+		let dBuf = self.depthBuf
+		let sBuf = self.shadowBuf
+		fixed (dBuf) {
+			fixed (sBuf) {
+				// SAFETY: depthBuf and shadowBuf are not resized during the color pass.
+				let dPtr = unsafe { dBuf.AsPtr() }
+				let sPtr = unsafe { sBuf.AsPtr() }
+				var pass: I64 = 0
+				for pass < 2 {
+					let calls = if pass == 0 {
+						self.renderList.opaque
+					} else {
+						self.renderList.transparent
 					}
-					let v0 = self.LoadClipVert(mesh, mesh.indices[ti * 3] as I64, hasUvs)
-					let v1 = self.LoadClipVert(mesh, mesh.indices[ti * 3 + 1] as I64, hasUvs)
-					let v2 = self.LoadClipVert(mesh, mesh.indices[ti * 3 + 2] as I64, hasUvs)
-					let nc = ClipTriangleNearZO(v0, v1, v2, zNearEps, var clipped)
-					var k: I64 = 1
-					for k + 1 < nc {
-						self.RasterizeColorTriangle(
-							clipped[0],
-							clipped[k],
-							clipped[k + 1],
-							mat,
-							scene,
-							camera.eye,
-							call.doubleSided,
-							isTrans,
-							call.receiveShadow,
-							hasShadow,
-							lightVp,
-							var target
-						)
-						k += 1
+					let isTrans = pass == 1
+					var ci: I64 = 0
+					for ci < calls.Len() {
+						if self.lastTrianglesRendered >= self.config.maxTrianglesPerFrame {
+							return .Ok(.())
+						}
+						let call = calls[ci]
+						let mesh = scene.meshes[call.meshIndex as I64]
+						let mat = if call.materialIndex >= 0 && call.materialIndex as I64 < scene.materials.Len() {
+							scene.materials[call.materialIndex as I64]
+						} else {
+							defaultMat
+						}
+						var prepMat = PreparedMaterial.FromMaterial(mat, scene.textures, self.config.enableBilinear)
+						let mvp = self.renderList.viewProjZO.Mul(call.modelMatrix)
+						self.PrepareMeshScratch(mesh, mvp, call.modelMatrix, call.normalMatrix)
+						let hasUvs = prepMat.hasTexture && mesh.uvs.Len() == mesh.VertexCount() * 2
+						let useShadow = anyShadowCaster && call.receiveShadow
+						let triCount = mesh.TriangleCount()
+						if prepMat.hasTexture {
+							let texPx = scene.textures[prepMat.texIndex].pixels
+							fixed (texPx) {
+								// SAFETY: texPx is pinned for >= prepMat.texW * prepMat.texH elements.
+								let texPtr = unsafe { texPx.AsPtr() }
+								let ctx = self.drawCtx
+								UpdateDrawShaderCtx(
+									ctx,
+									self.width,
+									self.height,
+									stride,
+									sSize,
+									sSizeF,
+									self.config.shadowBias,
+									self.config.shadowPcf3x3,
+									call.doubleSided,
+									isTrans,
+									self.config.enableBackfaceCull,
+									useShadow,
+									var prepMat,
+									var self.frameLights,
+									var shadowMat
+								)
+								self.DrawPreparedMesh(
+									mesh,
+									triCount,
+									hasUvs,
+									zNearEps,
+									var clipped,
+									ctx,
+									dPtr,
+									sPtr,
+									bufPtr,
+									texPtr,
+									var prepMat,
+									camX,
+									camY,
+									camZ
+								)
+							}
+						} else {
+							let ctx = self.drawCtx
+							UpdateDrawShaderCtx(
+								ctx,
+								self.width,
+								self.height,
+								stride,
+								sSize,
+								sSizeF,
+								self.config.shadowBias,
+								self.config.shadowPcf3x3,
+								call.doubleSided,
+								isTrans,
+								self.config.enableBackfaceCull,
+								useShadow,
+								var prepMat,
+								var self.frameLights,
+								var shadowMat
+							)
+							self.DrawPreparedMesh(
+								mesh,
+								triCount,
+								hasUvs,
+								zNearEps,
+								var clipped,
+								ctx,
+								dPtr,
+								sPtr,
+								bufPtr,
+								bufPtr,
+								var prepMat,
+								camX,
+								camY,
+								camZ
+							)
+						}
+						ci += 1
 					}
-					ti += 1
+					pass += 1
 				}
-				ci += 1
 			}
-			pass += 1
 		}
 		.Ok(.())
 	}

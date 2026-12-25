@@ -1,0 +1,356 @@
+//! Flat-scalar `@NoGC` single-directional-light shading kernels (zero `^DrawShaderCtx`
+//! `GcLoad`s inside the pixel loop, `FastInvSqrtF32` 2-iter Newton, binary-exponentiation
+//! `FastPowIntF32`, raw pointer texture/shadow sampling, and transcendental-free Schlick Fresnel).
+
+@file:NoGC
+
+import core.math
+
+@NoGC
+fun UnpackPixelF32(c: U32) -> struct(F32, F32, F32, F32) {
+	.(((c >> 24u32) & 0xFFu32) as F32, ((c >> 16u32) & 0xFFu32) as F32, ((c >> 8u32) & 0xFFu32) as F32, (c & 0xFFu32) as F32)
+}
+
+@NoGC
+fun SampleTexFlat(
+	texPtr: *U32,
+	tw: I64,
+	th: I64,
+	twf: F32,
+	thf: F32,
+	twm1f: F32,
+	thm1f: F32,
+	repeat: Bool,
+	bilinear: Bool,
+	u: F32,
+	v: F32
+) -> struct(F32, F32, F32, F32) {
+	let wu = WrapUvCoord(u, repeat)
+	let wv = WrapUvCoord(v, repeat)
+	if !bilinear {
+		var ix = (wu * twf) as I64
+		var iy = (wv * thf) as I64
+		if ix >= tw {
+			ix = tw - 1
+		} else if ix < 0 {
+			ix = 0
+		}
+		if iy >= th {
+			iy = th - 1
+		} else if iy < 0 {
+			iy = 0
+		}
+		// SAFETY: ix in [0, tw), iy in [0, th); texPtr pinned for >= tw * th elems.
+		let c = unsafe { texPtr[iy * tw + ix] }
+		return .(((c >> 24u32) & 0xFFu32) as F32 * INV_255_F32, ((c >> 16u32) & 0xFFu32) as F32 * INV_255_F32, ((c >> 8u32) & 0xFFu32) as F32 * INV_255_F32, (c & 0xFFu32) as F32 * INV_255_F32)
+	}
+	let fx = wu * twm1f
+	let fy = wv * thm1f
+	var x0 = fx as I64
+	var y0 = fy as I64
+	if x0 < 0 {
+		x0 = 0
+	} else if x0 >= tw {
+		x0 = tw - 1
+	}
+	if y0 < 0 {
+		y0 = 0
+	} else if y0 >= th {
+		y0 = th - 1
+	}
+	let x1 = if x0 + 1 < tw {
+		x0 + 1
+	} else if repeat {
+		0
+	} else {
+		x0
+	}
+	let y1 = if y0 + 1 < th {
+		y0 + 1
+	} else if repeat {
+		0
+	} else {
+		y0
+	}
+	let tx = fx - x0 as F32
+	let ty = fy - y0 as F32
+	let row0 = y0 * tw
+	let row1 = y1 * tw
+	// SAFETY: x0, x1 in [0, tw), y0, y1 in [0, th); texPtr pinned for >= tw * th elems.
+	let c00 = UnpackPixelF32(unsafe { texPtr[row0 + x0] })
+	let c10 = UnpackPixelF32(unsafe { texPtr[row0 + x1] })
+	let c01 = UnpackPixelF32(unsafe { texPtr[row1 + x0] })
+	let c11 = UnpackPixelF32(unsafe { texPtr[row1 + x1] })
+	let r0 = c00.0 + (c10.0 - c00.0) * tx
+	let g0 = c00.1 + (c10.1 - c00.1) * tx
+	let b0 = c00.2 + (c10.2 - c00.2) * tx
+	let a0 = c00.3 + (c10.3 - c00.3) * tx
+	let r1 = c01.0 + (c11.0 - c01.0) * tx
+	let g1 = c01.1 + (c11.1 - c01.1) * tx
+	let b1 = c01.2 + (c11.2 - c01.2) * tx
+	let a1 = c01.3 + (c11.3 - c01.3) * tx
+	.((r0 + (r1 - r0) * ty) * INV_255_F32, (g0 + (g1 - g0) * ty) * INV_255_F32, (b0 + (b1 - b0) * ty) * INV_255_F32, (a0 + (a1 - a0) * ty) * INV_255_F32)
+}
+
+@NoGC
+fun SampleShadowFactorFast(
+	shadowPtr: *F32,
+	shadowSize: I64,
+	shadowSizeF: F32,
+	lsx: F32,
+	lsy: F32,
+	lsz: F32,
+	bias: F32,
+	pcf3x3: Bool
+) -> F32 {
+	if shadowSize <= 0 || lsx < 0.0f32 || lsx >= shadowSizeF || lsy < 0.0f32 ||
+			lsy >= shadowSizeF || lsz < 0.0f32 || lsz > 1.0f32 {
+		return 1.0f32
+	}
+	let sx = lsx as I64
+	let sy = lsy as I64
+	if sx < 0 || sx >= shadowSize || sy < 0 || sy >= shadowSize {
+		return 1.0f32
+	}
+	let refZ = lsz - bias
+	if !pcf3x3 {
+		// SAFETY: sx, sy in [0, shadowSize); shadowPtr pinned for >= shadowSize * shadowSize elems.
+		let d = unsafe { shadowPtr[sy * shadowSize + sx] }
+		return if refZ > d { 0.0f32 } else { 1.0f32 }
+	}
+	if sx >= 1 && sx + 1 < shadowSize && sy >= 1 && sy + 1 < shadowSize {
+		let rowM1 = (sy - 1) * shadowSize + sx
+		let row0 = rowM1 + shadowSize
+		let rowP1 = row0 + shadowSize
+		var litCount: I64 = 0
+		// SAFETY: sx in [1, shadowSize-2], sy in [1, shadowSize-2]; all 9 taps are strictly in bounds.
+		unsafe {
+			litCount += if refZ <= shadowPtr[rowM1 - 1] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[rowM1] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[rowM1 + 1] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[row0 - 1] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[row0] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[row0 + 1] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[rowP1 - 1] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[rowP1] { 1 } else { 0 }
+			litCount += if refZ <= shadowPtr[rowP1 + 1] { 1 } else { 0 }
+		}
+		return litCount as F32 * INV_9_F32
+	}
+	var lit: F32 = 0.0f32
+	var cnt: F32 = 0.0f32
+	var oy: I64 = -1
+	for oy <= 1 {
+		let yy = sy + oy
+		if yy >= 0 && yy < shadowSize {
+			let rowOff = yy * shadowSize
+			var ox: I64 = -1
+			for ox <= 1 {
+				let xx = sx + ox
+				if xx >= 0 && xx < shadowSize {
+					// SAFETY: xx, yy in [0, shadowSize).
+					if refZ <= unsafe { shadowPtr[rowOff + xx] } {
+						lit += 1.0f32
+					}
+					cnt += 1.0f32
+				}
+				ox += 1
+			}
+		}
+		oy += 1
+	}
+	if cnt > 0.0f32 { lit / cnt } else { 1.0f32 }
+}
+
+@NoGC
+fun EvalSpecPowF32(nDotH: F32, sh: F32, shInt: I64) -> F32 {
+	if nDotH <= 0.0f32 {
+		return 0.0f32
+	}
+	if shInt > 0 {
+		return FastPowIntF32(nDotH, shInt)
+	}
+	math.Pow(nDotH as F64, sh as F64) as F32
+}
+
+/// Flat-scalar fast path for Blinn-Phong with a single directional light and no fog.
+@NoGC
+fun ShadeBlinnSingleDir(
+	brIn: F32,
+	bgIn: F32,
+	bbIn: F32,
+	baIn: F32,
+	sr: F32,
+	sg: F32,
+	sb: F32,
+	sh: F32,
+	shInt: I64,
+	hasSpec: Bool,
+	ambR: F32,
+	ambG: F32,
+	ambB: F32,
+	lx: F32,
+	ly: F32,
+	lz: F32,
+	dr: F32,
+	dg: F32,
+	db: F32,
+	camX: F32,
+	camY: F32,
+	camZ: F32,
+	wx: F32,
+	wy: F32,
+	wz: F32,
+	nxIn: F32,
+	nyIn: F32,
+	nzIn: F32,
+	lsx: F32,
+	lsy: F32,
+	lsz: F32,
+	useShadow: Bool,
+	shadowPtr: *F32,
+	shadowSize: I64,
+	shadowSizeF: F32,
+	shadowBias: F32,
+	shadowPcf3x3: Bool
+) -> U32 {
+	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
+	let nx = nxIn * invN
+	let ny = nyIn * invN
+	let nz = nzIn * invN
+	var outR = brIn * ambR
+	var outG = bgIn * ambG
+	var outB = bbIn * ambB
+	let nDotL = nx * lx + ny * ly + nz * lz
+	if nDotL > 0.0f32 {
+		let shF = if useShadow {
+			SampleShadowFactorFast(shadowPtr, shadowSize, shadowSizeF, lsx, lsy, lsz, shadowBias, shadowPcf3x3)
+		} else {
+			1.0f32
+		}
+		var spec: F32 = 0.0f32
+		if hasSpec {
+			let vx = camX - wx
+			let vy = camY - wy
+			let vz = camZ - wz
+			let invV = FastInvSqrtF32(vx * vx + vy * vy + vz * vz)
+			let hxRaw = lx + vx * invV
+			let hyRaw = ly + vy * invV
+			let hzRaw = lz + vz * invV
+			let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
+			if invH > 0.0f32 {
+				let nDotH = (nx * hxRaw + ny * hyRaw + nz * hzRaw) * invH
+				if nDotH > 0.0f32 {
+					spec = EvalSpecPowF32(if nDotH > 1.0f32 { 1.0f32 } else { nDotH }, sh, shInt)
+				}
+			}
+		}
+		let nDotLc = if nDotL > 1.0f32 { 1.0f32 } else { nDotL }
+		outR += dr * shF * (brIn * nDotLc + sr * spec)
+		outG += dg * shF * (bgIn * nDotLc + sg * spec)
+		outB += db * shF * (bbIn * nDotLc + sb * spec)
+	}
+	PackRgbaFastF32(outR, outG, outB, baIn)
+}
+
+/// Flat-scalar fast path for PbrLite with a single directional light and no fog.
+@NoGC
+fun ShadePbrSingleDir(
+	brIn: F32,
+	bgIn: F32,
+	bbIn: F32,
+	baIn: F32,
+	metal: F32,
+	kdBase: F32,
+	kSmith: F32,
+	oneMinusK: F32,
+	alpha2: F32,
+	alpha2M1: F32,
+	ambFac: F32,
+	ambR: F32,
+	ambG: F32,
+	ambB: F32,
+	lx: F32,
+	ly: F32,
+	lz: F32,
+	dr: F32,
+	dg: F32,
+	db: F32,
+	camX: F32,
+	camY: F32,
+	camZ: F32,
+	wx: F32,
+	wy: F32,
+	wz: F32,
+	nxIn: F32,
+	nyIn: F32,
+	nzIn: F32,
+	lsx: F32,
+	lsy: F32,
+	lsz: F32,
+	useShadow: Bool,
+	shadowPtr: *F32,
+	shadowSize: I64,
+	shadowSizeF: F32,
+	shadowBias: F32,
+	shadowPcf3x3: Bool
+) -> U32 {
+	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
+	let nx = nxIn * invN
+	let ny = nyIn * invN
+	let nz = nzIn * invN
+	var outR = brIn * ambR * ambFac
+	var outG = bgIn * ambG * ambFac
+	var outB = bbIn * ambB * ambFac
+	let nDotL = nx * lx + ny * ly + nz * lz
+	if nDotL > 0.0f32 {
+		let shF = if useShadow {
+			SampleShadowFactorFast(shadowPtr, shadowSize, shadowSizeF, lsx, lsy, lsz, shadowBias, shadowPcf3x3)
+		} else {
+			1.0f32
+		}
+		let nDotLc = if nDotL > 1.0f32 { 1.0f32 } else { nDotL }
+		let vx = camX - wx
+		let vy = camY - wy
+		let vz = camZ - wz
+		let invV = FastInvSqrtF32(vx * vx + vy * vy + vz * vz)
+		let vdx = vx * invV
+		let vdy = vy * invV
+		let vdz = vz * invV
+		let nDotV = ClampF32(nx * vdx + ny * vdy + nz * vdz, 0.001f32, 1.0f32)
+		let gV = nDotV / (nDotV * oneMinusK + kSmith)
+		let hxRaw = lx + vdx
+		let hyRaw = ly + vdy
+		let hzRaw = lz + vdz
+		let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
+		let hx = hxRaw * invH
+		let hy = hyRaw * invH
+		let hz = hzRaw * invH
+		let nDotH = ClampF32(nx * hx + ny * hy + nz * hz, 0.0f32, 1.0f32)
+		let vDotH = ClampF32(vdx * hx + vdy * hy + vdz * hz, 0.0f32, 1.0f32)
+		let dTerm = nDotH * nDotH * alpha2M1 + 1.0f32
+		let dDenom = PI_F32 * dTerm * dTerm
+		let ndf = if dDenom > 1e-7f32 {
+			alpha2 / dDenom
+		} else {
+			0.0f32
+		}
+		let gL = nDotLc / (nDotLc * oneMinusK + kSmith)
+		let fu = 1.0f32 - vDotH
+		let fu2 = fu * fu
+		let fresBase = fu2 * fu2 * fu
+		let f0r = 0.04f32 + (brIn - 0.04f32) * metal
+		let f0g = 0.04f32 + (bgIn - 0.04f32) * metal
+		let f0b = 0.04f32 + (bbIn - 0.04f32) * metal
+		let fr = f0r + (1.0f32 - f0r) * fresBase
+		let fg = f0g + (1.0f32 - f0g) * fresBase
+		let fb = f0b + (1.0f32 - f0b) * fresBase
+		let specScale = ndf * gV * gL / (4.0f32 * nDotV * nDotLc + 1e-4f32)
+		let kdPi = kdBase * INV_PI_F32
+		let rad = shF * nDotLc
+		outR += dr * rad * ((1.0f32 - fr) * brIn * kdPi + fr * specScale)
+		outG += dg * rad * ((1.0f32 - fg) * bgIn * kdPi + fg * specScale)
+		outB += db * rad * ((1.0f32 - fb) * bbIn * kdPi + fb * specScale)
+	}
+	PackRgbaFastF32(outR, outG, outB, baIn)
+}

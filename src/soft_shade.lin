@@ -8,6 +8,9 @@ import draw2d
 import vecmath
 
 const PI_F32: F32 = 3.14159265f32
+const INV_PI_F32: F32 = 0.318309886f32
+const INV_255_F32: F32 = 0.00392156863f32
+const INV_9_F32: F32 = 0.111111112f32
 
 @NoGC
 fun ClampF32(v: F32, lo: F32, hi: F32) -> F32 {
@@ -29,8 +32,17 @@ fun Div255FastI64(x: I64) -> I64 {
 @NoGC
 fun WrapUvCoord(t: F32, repeat: Bool) -> F32 {
 	if repeat {
-		let f = t - math.Floor(t as F64) as F32
-		if f < 0.0f32 { f + 1.0f32 } else { f }
+		if t >= 0.0f32 && t < 1.0f32 {
+			return t
+		}
+		var f = t - t as I64 as F32
+		if f < 0.0f32 {
+			f += 1.0f32
+		}
+		if f >= 1.0f32 {
+			f -= 1.0f32
+		}
+		f
 	} else {
 		ClampF32(t, 0.0f32, 1.0f32)
 	}

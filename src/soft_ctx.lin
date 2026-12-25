@@ -1,0 +1,256 @@
+//! Per-draw-call flat shader context (`^DrawShaderCtx`) allocated once on `SoftRenderer3d`
+//! and updated in-place once per draw call (0 B/op steady state). Using a managed ref `^T`
+//! avoids Lin 0.21.3 value-struct field-read memcpy (`ir_stmt.lin:2054-2082`) and lowers every
+//! `ctx.field` read to a single `GcLoad`. Holds zero raw pointers (passed separately).
+
+/// Reusable heap-allocated per-draw-call shader constants (`0` raw pointers, GC-clean).
+struct DrawShaderCtx {
+	w: I64
+	h: I64
+	wfHalf: F32
+	hfHalf: F32
+	stride: I64
+	shadowSize: I64
+	shadowSizeF: F32
+	shadowBias: F32
+	shadowPcf3x3: Bool
+	doubleSided: Bool
+	transparent: Bool
+	enableBackfaceCull: Bool
+	useShadow: Bool
+	dir0UseSh: Bool
+	needShadow: Bool
+	needUv: Bool
+	needWorld: Bool
+	needNormal: Bool
+	// 0=opaqueSolidUnlit, 1=opaqueBlinnDir0, 2=opaquePbrDir0, 3=general
+	fastMode: I32
+	solidUnlitColor: U32
+	// Material scalars
+	mBr: F32
+	mBg: F32
+	mBb: F32
+	mBa: F32
+	mSr: F32
+	mSg: F32
+	mSb: F32
+	mSh: F32
+	mShI: I64
+	mHasSpec: Bool
+	mMet: F32
+	mKd: F32
+	mKs: F32
+	mOmk: F32
+	mA2: F32
+	mA2m1: F32
+	mAmbF: F32
+	// Light / ambient scalars
+	ambR: F32
+	ambG: F32
+	ambB: F32
+	d0Lx: F32
+	d0Ly: F32
+	d0Lz: F32
+	d0R: F32
+	d0G: F32
+	d0B: F32
+	// Texture metadata
+	tw: I64
+	th: I64
+	twf: F32
+	thf: F32
+	twm1f: F32
+	thm1f: F32
+	tRep: Bool
+	tBil: Bool
+	// Flattened ortho shadow matrix
+	smValid: Bool
+	smOrtho: Bool
+	sm00: F32
+	sm01: F32
+	sm02: F32
+	sm03: F32
+	sm10: F32
+	sm11: F32
+	sm12: F32
+	sm13: F32
+	sm20: F32
+	sm21: F32
+	sm22: F32
+	sm23: F32
+}
+
+fun NewDrawShaderCtx() -> ^DrawShaderCtx {
+	box DrawShaderCtx{
+		w: 0
+		h: 0
+		wfHalf: 0.0f32
+		hfHalf: 0.0f32
+		stride: 0
+		shadowSize: 0
+		shadowSizeF: 0.0f32
+		shadowBias: 0.0f32
+		shadowPcf3x3: false
+		doubleSided: false
+		transparent: false
+		enableBackfaceCull: true
+		useShadow: false
+		dir0UseSh: false
+		needShadow: false
+		needUv: false
+		needWorld: false
+		needNormal: false
+		fastMode: 0i32
+		solidUnlitColor: 0u32
+		mBr: 1.0f32
+		mBg: 1.0f32
+		mBb: 1.0f32
+		mBa: 1.0f32
+		mSr: 0.0f32
+		mSg: 0.0f32
+		mSb: 0.0f32
+		mSh: 1.0f32
+		mShI: 1
+		mHasSpec: false
+		mMet: 0.0f32
+		mKd: 1.0f32
+		mKs: 0.0f32
+		mOmk: 1.0f32
+		mA2: 1.0f32
+		mA2m1: 0.0f32
+		mAmbF: 1.0f32
+		ambR: 0.0f32
+		ambG: 0.0f32
+		ambB: 0.0f32
+		d0Lx: 0.0f32
+		d0Ly: 1.0f32
+		d0Lz: 0.0f32
+		d0R: 0.0f32
+		d0G: 0.0f32
+		d0B: 0.0f32
+		tw: 0
+		th: 0
+		twf: 0.0f32
+		thf: 0.0f32
+		twm1f: 0.0f32
+		thm1f: 0.0f32
+		tRep: false
+		tBil: false
+		smValid: false
+		smOrtho: true
+		sm00: 1.0f32
+		sm01: 0.0f32
+		sm02: 0.0f32
+		sm03: 0.0f32
+		sm10: 0.0f32
+		sm11: 1.0f32
+		sm12: 0.0f32
+		sm13: 0.0f32
+		sm20: 0.0f32
+		sm21: 0.0f32
+		sm22: 1.0f32
+		sm23: 0.0f32
+	}
+}
+
+fun UpdateDrawShaderCtx(
+	ctx: ^DrawShaderCtx,
+	w: I64,
+	h: I64,
+	stride: I64,
+	shadowSize: I64,
+	shadowSizeF: F32,
+	shadowBias: F32,
+	shadowPcf3x3: Bool,
+	doubleSided: Bool,
+	transparent: Bool,
+	enableBackfaceCull: Bool,
+	useShadow: Bool,
+	var mat: PreparedMaterial,
+	var lights: PreparedFrameLights,
+	var sm: PreparedShadowMatF32
+) {
+	let singleDirNoFog = lights.dirCount == 1 && lights.ptCount == 0 && !lights.hasHemi && lights.fogKind == 0i32
+	let fastMode: I32 = if !transparent && mat.kind == 0i32 && !mat.hasTexture && lights.fogKind == 0i32 {
+		0i32
+	} else if !transparent && singleDirNoFog && mat.kind == 1i32 {
+		1i32
+	} else if !transparent && singleDirNoFog && mat.kind == 2i32 {
+		2i32
+	} else {
+		3i32
+	}
+	let needShadow = useShadow && sm.valid && sm.isOrtho && mat.kind != 0i32
+	ctx.w = w
+	ctx.h = h
+	ctx.wfHalf = w as F32 * 0.5f32
+	ctx.hfHalf = h as F32 * 0.5f32
+	ctx.stride = stride
+	ctx.shadowSize = shadowSize
+	ctx.shadowSizeF = shadowSizeF
+	ctx.shadowBias = shadowBias
+	ctx.shadowPcf3x3 = shadowPcf3x3
+	ctx.doubleSided = doubleSided
+	ctx.transparent = transparent
+	ctx.enableBackfaceCull = enableBackfaceCull
+	ctx.useShadow = useShadow
+	ctx.dir0UseSh = needShadow && lights.dir0CastShadow
+	ctx.needShadow = needShadow
+	ctx.needUv = mat.hasTexture
+	ctx.needWorld = mat.kind != 0i32 || lights.fogKind != 0i32
+	ctx.needNormal = mat.kind != 0i32
+	ctx.fastMode = fastMode
+	ctx.solidUnlitColor = if fastMode == 0i32 {
+		PackRgbaFastF32(mat.br, mat.bg, mat.bb, mat.ba)
+	} else {
+		0u32
+	}
+	ctx.mBr = mat.br
+	ctx.mBg = mat.bg
+	ctx.mBb = mat.bb
+	ctx.mBa = mat.ba
+	ctx.mSr = mat.sr
+	ctx.mSg = mat.sg
+	ctx.mSb = mat.sb
+	ctx.mSh = mat.shininess
+	ctx.mShI = mat.shininessInt
+	ctx.mHasSpec = mat.hasSpecular
+	ctx.mMet = mat.metal
+	ctx.mKd = mat.kdBase
+	ctx.mKs = mat.kSmith
+	ctx.mOmk = mat.oneMinusKSmith
+	ctx.mA2 = mat.alpha2
+	ctx.mA2m1 = mat.alpha2Minus1
+	ctx.mAmbF = mat.ambientFactor
+	ctx.ambR = lights.ambientR
+	ctx.ambG = lights.ambientG
+	ctx.ambB = lights.ambientB
+	ctx.d0Lx = lights.dir0Lx
+	ctx.d0Ly = lights.dir0Ly
+	ctx.d0Lz = lights.dir0Lz
+	ctx.d0R = lights.dir0R
+	ctx.d0G = lights.dir0G
+	ctx.d0B = lights.dir0B
+	ctx.tw = mat.texW
+	ctx.th = mat.texH
+	ctx.twf = mat.texWf
+	ctx.thf = mat.texHf
+	ctx.twm1f = mat.texWm1f
+	ctx.thm1f = mat.texHm1f
+	ctx.tRep = mat.texRepeat
+	ctx.tBil = mat.texBilinear
+	ctx.smValid = sm.valid
+	ctx.smOrtho = sm.isOrtho
+	ctx.sm00 = sm.m00
+	ctx.sm01 = sm.m01
+	ctx.sm02 = sm.m02
+	ctx.sm03 = sm.m03
+	ctx.sm10 = sm.m10
+	ctx.sm11 = sm.m11
+	ctx.sm12 = sm.m12
+	ctx.sm13 = sm.m13
+	ctx.sm20 = sm.m20
+	ctx.sm21 = sm.m21
+	ctx.sm22 = sm.m22
+	ctx.sm23 = sm.m23
+}

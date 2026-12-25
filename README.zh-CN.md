@@ -1,6 +1,6 @@
 # render3d
 
-纯 Lin（`[pure]`）3D 场景图、程序化几何体、glTF 2.0 场景导入与 CPU 线性混合蒙皮（LBS）、扁平 Arena SAH BVH 射线拾取与滑动碰撞、**2x2 Quad SIMD 软件光栅化器**（`SoftRenderer3d`，直出 `draw2d.SurfaceRgba`），以及 **`LWG3` WebGPU** 小端二进制命令流编码器。
+纯 Lin（`[pure]`）3D 场景图、程序化几何体、glTF 2.0 场景导入与 CPU 线性混合蒙皮（LBS）、扁平 Arena SAH BVH 射线拾取与滑动碰撞、**扫描线 `@NoGC` SIMD 软件光栅化器**（`SoftRenderer3d`，直出 `draw2d.SurfaceRgba`），以及 **`LWG3` WebGPU** 小端二进制命令流编码器。
 
 零 FFI、零 `@Extern` / `@Link`，可无缝编译至 Native（x86_64 / ARM64）、`wasm32` 与 JS 目标。
 
@@ -57,7 +57,7 @@ fun RenderDemo(var target: draw2d.SurfaceRgba) -> Unit ! render3d.Render3dError 
 - **资产与材质**：`Mesh3d`（`Box` / `Sphere` / `Plane` / `Cylinder` / `Torus` / `Grid` / `Axes`）, `Texture3d`, `Material3d`（`.Unlit` / `.BlinnPhong` / `.PbrLite`）, `Light3d`（`.Directional` / `.Point` / `.Hemisphere`）, `FogMode3d`, `Fog3d`
 - **glTF 与蒙皮**：`FromGltfScene`, `ApplySkinningInto`
 - **渲染队列**：`RenderList`, `DrawCall3d`（`PackFrameUniformsInto`, `PackObjectUniformInto`）
-- **软件光栅**：`SoftRenderer3d`, `SoftRenderConfig`（2x2 Quad 半空间边函数、Top-Left 填充规则、Sutherland-Hodgman 近平面裁剪、Early-Z、透视校正插值、1 级方向光阴影、双线性采样）
+- **软件光栅**：`SoftRenderer3d`, `SoftRenderConfig`（紧致扫描线增量半空间边函数、裁剪旁路与提前背面/视口剔除、Top-Left 填充规则、Sutherland-Hodgman 近平面裁剪、Early-Z、透视校正插值、顶点插值方向光阴影、3x3 PCF、`@NoGC` 扁平标量着色核 + `FastInvSqrtF32` / `FastPowIntF32`、双线性采样）
 - **BVH 拾取**：`Bvh3d`, `PickHit3d`（SAH 扁平 Arena BVH、Möller-Trumbore `Raycast`、`OverlapSphere`、`SlideSphere`、`SlideCapsule`）
 - **WebGPU 二进制流**：`Lwg3Writer`, `Lwg3Header`, `ParseLwg3Header`, `ValidateLwg3Stream`（`"LWG3"` v1，操作码 `0x01`–`0x0A`）
 
@@ -71,19 +71,27 @@ lin test --no-cache -v .
 lin test --no-cache --race -v .
 ```
 
-## Performance Baselines（性能基准）
+## Performance Baselines（性能基准：`0.1.0` → `0.1.1`）
 
 实测环境：`lin bench 0.21.3` | `aarch64-macos`（`--samples 5 --warmup 50ms --time 200ms`）：
 
-| 基准项 | 中位数 | 波动 | 分配 / 次 | 说明 |
-| :--- | :---: | :---: | :---: | :--- |
-| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `±0.7%` | `0 B / 0` | 双线性纹理 Blinn-Phong 立方体，320x180 |
-| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `±0.3%` | `51 B / 0` | PBR-Lite 球体 + 地面 + 256x256 阴影贴图 |
-| `BenchBvhRaycast1000Rays` | `1.8 ms` | `±0.3%` | `297.1 KB / 2002` | 2k 三角形球体 BVH 上 1,000 条射线 |
-| `BenchApplySkinning1000Verts` | `87.3 µs` | `±0.4%` | `0 B / 0` | 64 关节骨骼 1,000 顶点稳态蒙皮 |
-| `BenchTransformVerticesSimd4096` | `21.1 µs` | `±0.4%` | `0 B / 0` | 4,096 顶点 SoA 裁剪空间变换 |
+| 基准项 | 优化前 (`0.1.0`) | 优化后 (`0.1.1`) | 加速比 | 波动 | 分配 / 次 (`0.1.1`) | 说明 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `2.0 ms` | **`4.10x`** | `±4.5%` | `9 B / 0` | 双线性纹理 Blinn-Phong 立方体，320x180 |
+| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `4.4 ms` | **`5.64x`** | `±0.0%` | `9 B / 0` | PBR-Lite 球体 + 地面 + 256x256 阴影贴图 |
+| `BenchSoftRenderSphereShadow640x360` | `99.8 ms`（`0.1.1` 初版） | `17.4 ms` | **`5.74x`** | `±0.2%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 512x512 阴影贴图（3x3 PCF） |
+| `BenchBvhRaycast1000Rays` | `1.8 ms` | `1.8 ms` | `1.00x` | `±0.3%` | `297.0 KB / 2001` | 2k 三角形球体 BVH 上 1,000 条射线 |
+| `BenchApplySkinning1000Verts` | `87.3 µs` | `86.7 µs` | `1.01x` | `±0.1%` | `0 B / 0` | 64 关节骨骼 1,000 顶点稳态蒙皮 |
+| `BenchTransformVerticesSimd4096` | `21.1 µs` | `22.0 µs` | `0.96x` | `±0.6%` | `0 B / 0` | 4,096 顶点 SoA 裁剪空间变换 |
 
-`SoftRenderer3d` 在 `aarch64-macos` 上为单线程稳态 `0 allocs/op` 渲染；`BenchApplySkinning1000Verts`（`87.3 µs`、`0 B / 0`）与 `BenchTransformVerticesSimd4096`（`21.1 µs`、`0 B / 0`）均稳达目标。`Bvh3d.Raycast` 栈复用与 `SoftRenderer3d` 分带并行将作为 v0.2 优化方向。
+`0.1.1` 在稳态 `0 allocs/op` 下实现 **`4.10x`–`5.74x`** 软光栅提速：
+- 预解包 `PreparedFrameLights`、`PreparedMaterial`、`PreparedShadowMatF32` 与可复用 `^DrawShaderCtx`（`soft_prep.lin`, `soft_ctx.lin`）。
+- 裁剪旁路 + 在 `LoadClipVert` / `LoadShadowVert` 之前执行提前近平面/退化/背面/视口剔除（`soft_draw_mesh.lin`, `soft_raster.lin`, `soft_shadow.lin`）。
+- `@NoGC` 按材质特化扫描线循环（`RasterizeSolidUnlitLoopNoGc`, `RasterizeBlinnDirLoopNoGc`, `RasterizePbrDirLoopNoGc`），将全部上下文标量提升到像素循环之外（`soft_raster_loops.lin`, `soft_raster_color.lin`）。
+- 扁平标量 `@NoGC` 着色核：`FastInvSqrtF32`（`core.mem.BitCast` 两轮牛顿迭代，误差 `<1e-6`）、`FastPowIntF32`、纯 `F32` `WrapUvCoord`、顶点阶段正交阴影坐标插值及 `fixed` 原始指针读写深度/阴影/纹理缓冲（`soft_shade_dir.lin`）。
+- `soft_opt_diff_test.lin` 对 240 个随机三角形与参考 `ShadeFragment` 对拍通过（`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left 零裂缝, Early-Z 深度一致）。
+
+`Bvh3d.Raycast` 栈复用与 `SoftRenderer3d` 分带并行将作为 v0.2 优化方向。
 
 ## Known Limitations（已知限制）
 

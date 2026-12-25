@@ -1,0 +1,524 @@
+//! Triangle setup, backface culling, vertex-stage ortho shadow projection, and
+//! mode-specialized scanline dispatch for `SoftRenderer3d`.
+
+import core.math
+
+def SoftRenderer3d {
+	fun RasterizeColorTriangleCtx(
+		var self,
+		ctx: ^DrawShaderCtx,
+		dPtr: *F32,
+		sPtr: *F32,
+		bPtr: *U32,
+		texPtr: *U32,
+		var mat: PreparedMaterial,
+		var lights: PreparedFrameLights,
+		camX: F32,
+		camY: F32,
+		camZ: F32,
+		sx0: F32,
+		sy0: F32,
+		cz0: F32,
+		invW0: F32,
+		wx0: F32,
+		wy0: F32,
+		wz0: F32,
+		nx0: F32,
+		ny0: F32,
+		nz0: F32,
+		u0: F32,
+		v0: F32,
+		sx1: F32,
+		sy1: F32,
+		cz1: F32,
+		invW1: F32,
+		wx1: F32,
+		wy1: F32,
+		wz1: F32,
+		nx1: F32,
+		ny1: F32,
+		nz1: F32,
+		u1: F32,
+		v1: F32,
+		sx2: F32,
+		sy2: F32,
+		cz2: F32,
+		invW2: F32,
+		wx2: F32,
+		wy2: F32,
+		wz2: F32,
+		nx2: F32,
+		ny2: F32,
+		nz2: F32,
+		u2: F32,
+		v2: F32
+	) {
+		let signedArea = EdgeFn(sx0, sy0, sx1, sy1, sx2, sy2)
+		if signedArea > -1e-5f32 && signedArea < 1e-5f32 {
+			return
+		}
+		let isBackface = signedArea < 0.0f32
+		if isBackface && ctx.enableBackfaceCull && !ctx.doubleSided {
+			return
+		}
+		var ax = sx0
+		var ay = sy0
+		var acz = cz0
+		var invWa = invW0
+		var awx0 = wx0
+		var awy0 = wy0
+		var awz0 = wz0
+		var anx0 = nx0
+		var any0 = ny0
+		var anz0 = nz0
+		var au0 = u0
+		var av0 = v0
+		var bx = sx1
+		var by = sy1
+		var bcz = cz1
+		var invWb = invW1
+		var bwx0 = wx1
+		var bwy0 = wy1
+		var bwz0 = wz1
+		var bnx0 = nx1
+		var bny0 = ny1
+		var bnz0 = nz1
+		var bu0 = u1
+		var bv0 = v1
+		var cx = sx2
+		var cy = sy2
+		var ccz = cz2
+		var invWc = invW2
+		var cwx0 = wx2
+		var cwy0 = wy2
+		var cwz0 = wz2
+		var cnx0 = nx2
+		var cny0 = ny2
+		var cnz0 = nz2
+		var cu0 = u2
+		var cv0 = v2
+		if isBackface {
+			bx = sx2
+			by = sy2
+			bcz = cz2
+			invWb = invW2
+			bwx0 = wx2
+			bwy0 = wy2
+			bwz0 = wz2
+			bnx0 = nx2
+			bny0 = ny2
+			bnz0 = nz2
+			bu0 = u2
+			bv0 = v2
+			cx = sx1
+			cy = sy1
+			ccz = cz1
+			invWc = invW1
+			cwx0 = wx1
+			cwy0 = wy1
+			cwz0 = wz1
+			cnx0 = nx1
+			cny0 = ny1
+			cnz0 = nz1
+			cu0 = u1
+			cv0 = v1
+		}
+		let area = if isBackface { -signedArea } else { signedArea }
+		if area <= 1e-5f32 {
+			return
+		}
+		let w = ctx.w
+		let h = ctx.h
+		let minXi = math.ClampI64(FastFloorI64(Min3F32(ax, bx, cx)), 0, w - 1)
+		let maxXi = math.ClampI64(FastCeilI64(Max3F32(ax, bx, cx)), 0, w - 1)
+		let minYi = math.ClampI64(FastFloorI64(Min3F32(ay, by, cy)), 0, h - 1)
+		let maxYi = math.ClampI64(FastCeilI64(Max3F32(ay, by, cy)), 0, h - 1)
+		let invArea = 1.0f32 / area
+		let az = acz * invWa
+		let bz = bcz * invWb
+		let cz = ccz * invWc
+		let tl0 = IsTopLeftEdge(bx, by, cx, cy)
+		let tl1 = IsTopLeftEdge(cx, cy, ax, ay)
+		let tl2 = IsTopLeftEdge(ax, ay, bx, by)
+		let fm = ctx.fastMode
+		if fm == 0i32 {
+			self.lastPixelsShaded += RasterizeSolidUnlitLoopNoGc(
+				ctx,
+				dPtr,
+				bPtr,
+				ax,
+				ay,
+				az,
+				bx,
+				by,
+				bz,
+				cx,
+				cy,
+				cz,
+				invArea,
+				tl0,
+				tl1,
+				tl2,
+				minXi,
+				maxXi,
+				minYi,
+				maxYi
+			)
+			self.lastTrianglesRendered += 1
+			return
+		}
+		let nSign: F32 = if isBackface && ctx.doubleSided {
+			-1.0f32
+		} else {
+			1.0f32
+		}
+		let dInvWba = invWb - invWa
+		let dInvWca = invWc - invWa
+		let awx = awx0 * invWa
+		let awy = awy0 * invWa
+		let awz = awz0 * invWa
+		let dWxBa = bwx0 * invWb - awx
+		let dWyBa = bwy0 * invWb - awy
+		let dWzBa = bwz0 * invWb - awz
+		let dWxCa = cwx0 * invWc - awx
+		let dWyCa = cwy0 * invWc - awy
+		let dWzCa = cwz0 * invWc - awz
+		let nsWa = nSign * invWa
+		let nsWb = nSign * invWb
+		let nsWc = nSign * invWc
+		let anx = anx0 * nsWa
+		let any = any0 * nsWa
+		let anz = anz0 * nsWa
+		let dNxBa = bnx0 * nsWb - anx
+		let dNyBa = bny0 * nsWb - any
+		let dNzBa = bnz0 * nsWb - anz
+		let dNxCa = cnx0 * nsWc - anx
+		let dNyCa = cny0 * nsWc - any
+		let dNzCa = cnz0 * nsWc - anz
+		let au = au0 * invWa
+		let av = av0 * invWa
+		let dUBa = bu0 * invWb - au
+		let dVBa = bv0 * invWb - av
+		let dUCa = cu0 * invWc - au
+		let dVCa = cv0 * invWc - av
+		var alsx: F32 = 0.0f32
+		var alsy: F32 = 0.0f32
+		var alsz: F32 = 0.0f32
+		var dLsxBa: F32 = 0.0f32
+		var dLsyBa: F32 = 0.0f32
+		var dLszBa: F32 = 0.0f32
+		var dLsxCa: F32 = 0.0f32
+		var dLsyCa: F32 = 0.0f32
+		var dLszCa: F32 = 0.0f32
+		if (fm == 3i32 && ctx.needShadow) || (fm != 3i32 && ctx.dir0UseSh) {
+			let sHalf = ctx.shadowSizeF * 0.5f32
+			let lxa = (ctx.sm00 * awx0 + ctx.sm01 * awy0 + ctx.sm02 * awz0 + ctx.sm03) * sHalf + sHalf
+			let lya = sHalf - (ctx.sm10 * awx0 + ctx.sm11 * awy0 + ctx.sm12 * awz0 + ctx.sm13) * sHalf
+			let lza = ctx.sm20 * awx0 + ctx.sm21 * awy0 + ctx.sm22 * awz0 + ctx.sm23
+			let lxb = (ctx.sm00 * bwx0 + ctx.sm01 * bwy0 + ctx.sm02 * bwz0 + ctx.sm03) * sHalf + sHalf
+			let lyb = sHalf - (ctx.sm10 * bwx0 + ctx.sm11 * bwy0 + ctx.sm12 * bwz0 + ctx.sm13) * sHalf
+			let lzb = ctx.sm20 * bwx0 + ctx.sm21 * bwy0 + ctx.sm22 * bwz0 + ctx.sm23
+			let lxc = (ctx.sm00 * cwx0 + ctx.sm01 * cwy0 + ctx.sm02 * cwz0 + ctx.sm03) * sHalf + sHalf
+			let lyc = sHalf - (ctx.sm10 * cwx0 + ctx.sm11 * cwy0 + ctx.sm12 * cwz0 + ctx.sm13) * sHalf
+			let lzc = ctx.sm20 * cwx0 + ctx.sm21 * cwy0 + ctx.sm22 * cwz0 + ctx.sm23
+			alsx = lxa * invWa
+			alsy = lya * invWa
+			alsz = lza * invWa
+			dLsxBa = lxb * invWb - alsx
+			dLsyBa = lyb * invWb - alsy
+			dLszBa = lzb * invWb - alsz
+			dLsxCa = lxc * invWc - alsx
+			dLsyCa = lyc * invWc - alsy
+			dLszCa = lzc * invWc - alsz
+		}
+		if fm == 1i32 {
+			self.lastPixelsShaded += RasterizeBlinnDirLoopNoGc(
+				ctx,
+				dPtr,
+				sPtr,
+				bPtr,
+				texPtr,
+				camX,
+				camY,
+				camZ,
+				ax,
+				ay,
+				az,
+				invWa,
+				bx,
+				by,
+				bz,
+				cx,
+				cy,
+				cz,
+				dInvWba,
+				dInvWca,
+				awx,
+				awy,
+				awz,
+				dWxBa,
+				dWyBa,
+				dWzBa,
+				dWxCa,
+				dWyCa,
+				dWzCa,
+				anx,
+				any,
+				anz,
+				dNxBa,
+				dNyBa,
+				dNzBa,
+				dNxCa,
+				dNyCa,
+				dNzCa,
+				au,
+				av,
+				dUBa,
+				dVBa,
+				dUCa,
+				dVCa,
+				alsx,
+				alsy,
+				alsz,
+				dLsxBa,
+				dLsyBa,
+				dLszBa,
+				dLsxCa,
+				dLsyCa,
+				dLszCa,
+				invArea,
+				tl0,
+				tl1,
+				tl2,
+				minXi,
+				maxXi,
+				minYi,
+				maxYi
+			)
+		} else if fm == 2i32 {
+			self.lastPixelsShaded += RasterizePbrDirLoopNoGc(
+				ctx,
+				dPtr,
+				sPtr,
+				bPtr,
+				texPtr,
+				camX,
+				camY,
+				camZ,
+				ax,
+				ay,
+				az,
+				invWa,
+				bx,
+				by,
+				bz,
+				cx,
+				cy,
+				cz,
+				dInvWba,
+				dInvWca,
+				awx,
+				awy,
+				awz,
+				dWxBa,
+				dWyBa,
+				dWzBa,
+				dWxCa,
+				dWyCa,
+				dWzCa,
+				anx,
+				any,
+				anz,
+				dNxBa,
+				dNyBa,
+				dNzBa,
+				dNxCa,
+				dNyCa,
+				dNzCa,
+				au,
+				av,
+				dUBa,
+				dVBa,
+				dUCa,
+				dVCa,
+				alsx,
+				alsy,
+				alsz,
+				dLsxBa,
+				dLsyBa,
+				dLszBa,
+				dLsxCa,
+				dLsyCa,
+				dLszCa,
+				invArea,
+				tl0,
+				tl1,
+				tl2,
+				minXi,
+				maxXi,
+				minYi,
+				maxYi
+			)
+		} else {
+			self.RasterizeGeneralLoop(
+				ctx,
+				dPtr,
+				sPtr,
+				bPtr,
+				texPtr,
+				var mat,
+				var lights,
+				camX,
+				camY,
+				camZ,
+				ax,
+				ay,
+				az,
+				invWa,
+				bx,
+				by,
+				bz,
+				cx,
+				cy,
+				cz,
+				dInvWba,
+				dInvWca,
+				awx,
+				awy,
+				awz,
+				dWxBa,
+				dWyBa,
+				dWzBa,
+				dWxCa,
+				dWyCa,
+				dWzCa,
+				anx,
+				any,
+				anz,
+				dNxBa,
+				dNyBa,
+				dNzBa,
+				dNxCa,
+				dNyCa,
+				dNzCa,
+				au,
+				av,
+				dUBa,
+				dVBa,
+				dUCa,
+				dVCa,
+				alsx,
+				alsy,
+				alsz,
+				dLsxBa,
+				dLsyBa,
+				dLszBa,
+				dLsxCa,
+				dLsyCa,
+				dLszCa,
+				invArea,
+				tl0,
+				tl1,
+				tl2,
+				minXi,
+				maxXi,
+				minYi,
+				maxYi
+			)
+		}
+		self.lastTrianglesRendered += 1
+	}
+
+	fun RasterizeColorTriangleFast(
+		var self,
+		v0In: ClipVert,
+		v1In: ClipVert,
+		v2In: ClipVert,
+		var mat: PreparedMaterial,
+		texPtr: *U32,
+		var lights: PreparedFrameLights,
+		camX: F32,
+		camY: F32,
+		camZ: F32,
+		doubleSided: Bool,
+		transparent: Bool,
+		useShadow: Bool,
+		var shadowMat: PreparedShadowMatF32,
+		depthPtr: *F32,
+		shadowPtr: *F32,
+		shadowSize: I64,
+		shadowSizeF: F32,
+		bufPtr: *U32,
+		stride: I64
+	) {
+		let ctx = self.drawCtx
+		UpdateDrawShaderCtx(
+			ctx,
+			self.width,
+			self.height,
+			stride,
+			shadowSize,
+			shadowSizeF,
+			self.config.shadowBias,
+			self.config.shadowPcf3x3,
+			doubleSided,
+			transparent,
+			self.config.enableBackfaceCull,
+			useShadow,
+			var mat,
+			var lights,
+			var shadowMat
+		)
+		let invW0 = 1.0f32 / v0In.cw
+		let invW1 = 1.0f32 / v1In.cw
+		let invW2 = 1.0f32 / v2In.cw
+		self.RasterizeColorTriangleCtx(
+			ctx,
+			depthPtr,
+			shadowPtr,
+			bufPtr,
+			texPtr,
+			var mat,
+			var lights,
+			camX,
+			camY,
+			camZ,
+			v0In.cx * invW0 * ctx.wfHalf + ctx.wfHalf,
+			ctx.hfHalf - v0In.cy * invW0 * ctx.hfHalf,
+			v0In.cz,
+			invW0,
+			v0In.wx,
+			v0In.wy,
+			v0In.wz,
+			v0In.nx,
+			v0In.ny,
+			v0In.nz,
+			v0In.u,
+			v0In.v,
+			v1In.cx * invW1 * ctx.wfHalf + ctx.wfHalf,
+			ctx.hfHalf - v1In.cy * invW1 * ctx.hfHalf,
+			v1In.cz,
+			invW1,
+			v1In.wx,
+			v1In.wy,
+			v1In.wz,
+			v1In.nx,
+			v1In.ny,
+			v1In.nz,
+			v1In.u,
+			v1In.v,
+			v2In.cx * invW2 * ctx.wfHalf + ctx.wfHalf,
+			ctx.hfHalf - v2In.cy * invW2 * ctx.hfHalf,
+			v2In.cz,
+			invW2,
+			v2In.wx,
+			v2In.wy,
+			v2In.wz,
+			v2In.nx,
+			v2In.ny,
+			v2In.nz,
+			v2In.u,
+			v2In.v
+		)
+	}
+}

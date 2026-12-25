@@ -1,4 +1,4 @@
-//! Directional shadow-map frustum setup and depth-only triangle rasterizer for `SoftRenderer3d`.
+//! Directional shadow-map frustum setup and depth-only incremental scanline rasterizer for `SoftRenderer3d`.
 
 import core.math
 import vecmath
@@ -85,20 +85,110 @@ fun BuildShadowViewProj(lightDir: vecmath.Vec3, scene: Scene3d) -> vecmath.Mat4 
 }
 
 def SoftRenderer3d {
+	/// Prepares only clip-space positions for the shadow depth pass (skips world positions, normals, and UVs).
+	fun PrepareShadowPositionsOnly(var self, mesh: Mesh3d, mvp: vecmath.Mat4) {
+		let vCount = mesh.VertexCount()
+		ResizeListF32(var self.srcX, vCount)
+		ResizeListF32(var self.srcY, vCount)
+		ResizeListF32(var self.srcZ, vCount)
+		ResizeListF32(var self.clipX, vCount)
+		ResizeListF32(var self.clipY, vCount)
+		ResizeListF32(var self.clipZ, vCount)
+		ResizeListF32(var self.clipW, vCount)
+
+		let posList = mesh.positions
+		let sxList = self.srcX
+		let syList = self.srcY
+		let szList = self.srcZ
+		fixed (posList, sxList, syList, szList) {
+			// SAFETY: posList has >= vCount * 3 elems and srcX/Y/Z were resized to >= vCount.
+			unsafe {
+				let pPtr = posList.AsPtr()
+				let xPtr = sxList.AsPtr()
+				let yPtr = syList.AsPtr()
+				let zPtr = szList.AsPtr()
+				var i: I64 = 0
+				for i < vCount {
+					let b = i * 3
+					xPtr[i] = pPtr[b]
+					yPtr[i] = pPtr[b + 1]
+					zPtr[i] = pPtr[b + 2]
+					i += 1
+				}
+			}
+		}
+		TransformVerticesSoaSimd(
+			mvp,
+			self.srcX.AsSlice(),
+			self.srcY.AsSlice(),
+			self.srcZ.AsSlice(),
+			vCount,
+			var self.clipX,
+			var self.clipY,
+			var self.clipZ,
+			var self.clipW
+		)
+	}
+
 	fun RasterizeDepthTriangle(var self, v0: ClipVert, v1: ClipVert, v2: ClipVert, sSize: I64) {
-		let invW0 = 1.0f32 / v0.cw
-		let invW1 = 1.0f32 / v1.cw
-		let invW2 = 1.0f32 / v2.cw
+		let sBuf = self.shadowBuf
+		fixed (sBuf) {
+			// SAFETY: sBuf is pinned and sized >= sSize * sSize in RenderScene shadow pass.
+			let sPtr = unsafe { sBuf.AsPtr() }
+			self.RasterizeDepthTrianglePtr(v0, v1, v2, sSize, sPtr)
+		}
+	}
+
+	fun RasterizeDepthTrianglePtr(self, v0: ClipVert, v1: ClipVert, v2: ClipVert, sSize: I64, sPtr: *F32) {
+		self.RasterizeDepthTriRaw(
+			v0.cx,
+			v0.cy,
+			v0.cz,
+			v0.cw,
+			v1.cx,
+			v1.cy,
+			v1.cz,
+			v1.cw,
+			v2.cx,
+			v2.cy,
+			v2.cz,
+			v2.cw,
+			sSize,
+			sPtr
+		)
+	}
+
+	fun RasterizeDepthTriRaw(
+		self,
+		cx0: F32,
+		cy0: F32,
+		cz0: F32,
+		cw0: F32,
+		cx1: F32,
+		cy1: F32,
+		cz1: F32,
+		cw1: F32,
+		cx2: F32,
+		cy2: F32,
+		cz2: F32,
+		cw2: F32,
+		sSize: I64,
+		sPtr: *F32
+	) {
+		let invW0 = 1.0f32 / cw0
+		let invW1 = 1.0f32 / cw1
+		let invW2 = 1.0f32 / cw2
 		let sf = sSize as F32
-		let sx0 = (v0.cx * invW0 * 0.5f32 + 0.5f32) * sf
-		let sy0 = (0.5f32 - v0.cy * invW0 * 0.5f32) * sf
-		let sz0 = v0.cz * invW0
-		let sx1 = (v1.cx * invW1 * 0.5f32 + 0.5f32) * sf
-		let sy1 = (0.5f32 - v1.cy * invW1 * 0.5f32) * sf
-		let sz1 = v1.cz * invW1
-		let sx2 = (v2.cx * invW2 * 0.5f32 + 0.5f32) * sf
-		let sy2 = (0.5f32 - v2.cy * invW2 * 0.5f32) * sf
-		let sz2 = v2.cz * invW2
+		let sHalf = sf * 0.5f32
+		let sx0 = cx0 * invW0 * sHalf + sHalf
+		let sy0 = sHalf - cy0 * invW0 * sHalf
+		let sz0 = cz0 * invW0
+		let sx1 = cx1 * invW1 * sHalf + sHalf
+		let sy1 = sHalf - cy1 * invW1 * sHalf
+		let sz1 = cz1 * invW1
+		let sx2 = cx2 * invW2 * sHalf + sHalf
+		let sy2 = sHalf - cy2 * invW2 * sHalf
+		let sz2 = cz2 * invW2
 
 		var area = EdgeFn(sx0, sy0, sx1, sy1, sx2, sy2)
 		if area > -1e-4f32 && area < 1e-4f32 {
@@ -126,34 +216,63 @@ def SoftRenderer3d {
 			area = -area
 		}
 		let invArea = 1.0f32 / area
-		let minX = math.ClampI64(math.Floor(math.Min(ax as F64, math.Min(bx as F64, cx as F64))) as I64, 0, sSize - 1)
-		let maxX = math.ClampI64(math.Ceil(math.Max(ax as F64, math.Max(bx as F64, cx as F64))) as I64, 0, sSize - 1)
-		let minY = math.ClampI64(math.Floor(math.Min(ay as F64, math.Min(by as F64, cy as F64))) as I64, 0, sSize - 1)
-		let maxY = math.ClampI64(math.Ceil(math.Max(ay as F64, math.Max(by as F64, cy as F64))) as I64, 0, sSize - 1)
+		let maxBound = sSize - 1
+		let minX = math.ClampI64(FastFloorI64(Min3F32(ax, bx, cx)), 0, maxBound)
+		let maxX = math.ClampI64(FastCeilI64(Max3F32(ax, bx, cx)), 0, maxBound)
+		let minY = math.ClampI64(FastFloorI64(Min3F32(ay, by, cy)), 0, maxBound)
+		let maxY = math.ClampI64(FastCeilI64(Max3F32(ay, by, cy)), 0, maxBound)
+
+		let e0Dx = cy - by
+		let e0Dy = bx - cx
+		let e1Dx = ay - cy
+		let e1Dy = cx - ax
+		let e2Dx = by - ay
+		let e2Dy = ax - bx
+
+		let dzDx = (e0Dx * az + e1Dx * bz + e2Dx * cz) * invArea
+		let dzDy = (e0Dy * az + e1Dy * bz + e2Dy * cz) * invArea
+
+		let pxStart = minX as F32 + 0.5f32
+		let pyStart = minY as F32 + 0.5f32
+		var rowE0 = EdgeFn(bx, by, cx, cy, pxStart, pyStart)
+		var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, pyStart)
+		var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, pyStart)
+		var rowZ = (rowE0 * az + rowE1 * bz + rowE2 * cz) * invArea
+
 		var y = minY
 		for y <= maxY {
-			let py = y as F32 + 0.5f32
+			var w0 = rowE0
+			var w1 = rowE1
+			var w2 = rowE2
+			var z = rowZ
 			let rowOff = y * sSize
+			var entered = false
 			var x = minX
 			for x <= maxX {
-				let px = x as F32 + 0.5f32
-				let w0 = EdgeFn(bx, by, cx, cy, px, py)
-				let w1 = EdgeFn(cx, cy, ax, ay, px, py)
-				let w2 = EdgeFn(ax, ay, bx, by, px, py)
 				if w0 >= 0.0f32 && w1 >= 0.0f32 && w2 >= 0.0f32 {
-					let l0 = w0 * invArea
-					let l1 = w1 * invArea
-					let l2 = w2 * invArea
-					let z = l0 * az + l1 * bz + l2 * cz
+					entered = true
 					if z >= 0.0f32 && z <= 1.0f32 {
 						let idx = rowOff + x
-						if z < self.shadowBuf[idx] {
-							self.shadowBuf.Set(idx, z)
+						// SAFETY: x in [0, sSize), y in [0, sSize), so idx in [0, sSize * sSize).
+						unsafe {
+							if z < sPtr[idx] {
+								sPtr[idx] = z
+							}
 						}
 					}
+				} else if entered {
+					break
 				}
+				w0 += e0Dx
+				w1 += e1Dx
+				w2 += e2Dx
+				z += dzDx
 				x += 1
 			}
+			rowE0 += e0Dy
+			rowE1 += e1Dy
+			rowE2 += e2Dy
+			rowZ += dzDy
 			y += 1
 		}
 	}

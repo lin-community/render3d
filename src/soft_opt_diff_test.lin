@@ -1,0 +1,782 @@
+//! Differential tests for Spec 76 `render3d@0.1.1` fast rasterizer & shader:
+//! compares `ShadeFragmentFast` + vertex-interpolated shadow coords against reference
+//! `ShadeFragment` over 200+ random triangles covering `Unlit`/`BlinnPhong`/`PbrLite`,
+//! hard shadow & 3x3 PCF, bilinear texture, alpha blend, double-sided normals,
+//! Top-Left shared-edge zero-crack parity, and Early-Z depth buffer match.
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import draw2d
+import std.testing
+import vecmath
+
+struct DiffRng {
+	state: U64
+}
+
+def DiffRng {
+	fun NextU64(var self) -> U64 {
+		self.state = self.state * 6364136223846793005u64 + 1442695040888963407u64
+		self.state
+	}
+
+	fun NextF32(var self, lo: F32, hi: F32) -> F32 {
+		let t = ((self.NextU64() >> 40u64) & 0xFFFFFFu64) as F32 / 16777215.0f32
+		lo + (hi - lo) * t
+	}
+
+	fun NextI64(var self, n: I64) -> I64 {
+		(self.NextU64() >> 33u64) as I64 % n
+	}
+}
+
+fun AbsI64Diff(a: I64, b: I64) -> I64 {
+	if a >= b { a - b } else { b - a }
+}
+
+fun MaxChannelDiffRgb(a: U32, b: U32) -> I64 {
+	let dr = AbsI64Diff(draw2d.RgbaToR(a) as I64, draw2d.RgbaToR(b) as I64)
+	let dg = AbsI64Diff(draw2d.RgbaToG(a) as I64, draw2d.RgbaToG(b) as I64)
+	let db = AbsI64Diff(draw2d.RgbaToB(a) as I64, draw2d.RgbaToB(b) as I64)
+	let m = if dr > dg { dr } else { dg }
+	if db > m { db } else { m }
+}
+
+fun MakeDiffTestTexture(size: I64) -> Texture3d {
+	var px: List[U32] = List[U32].WithCapacity(size * size)
+	var y: I64 = 0
+	for y < size {
+		var x: I64 = 0
+		for x < size {
+			let r = (x * 255 / size) as I64
+			let g = (y * 255 / size) as I64
+			let b = ((x + y) * 127 / size) as I64
+			let a = if (x + y) % 5 == 0 { 180i64 } else { 255i64 }
+			px.Push(draw2d.Rgba(r, g, b, a))
+			x += 1
+		}
+		y += 1
+	}
+	Texture3d{
+		width: size
+		height: size
+		pixels: px
+		repeatWrap: true
+		linearFilter: true
+	}
+}
+
+fun MakeSyntheticShadowBuf(size: I64) -> List[F32] {
+	var buf: List[F32] = List[F32].WithCapacity(size * size)
+	var y: I64 = 0
+	for y < size {
+		var x: I64 = 0
+		for x < size {
+			let d = if (x / 4 + y / 4) % 2 == 0 {
+				0.35f32
+			} else {
+				0.75f32
+			}
+			buf.Push(d)
+			x += 1
+		}
+		y += 1
+	}
+	buf
+}
+
+fun RasterizeRefTriangle(
+	v0: ClipVert,
+	v1: ClipVert,
+	v2: ClipVert,
+	w: I64,
+	h: I64,
+	mat: Material3d,
+	scene: Scene3d,
+	camPos: vecmath.Vec3,
+	doubleSided: Bool,
+	transparent: Bool,
+	receiveShadow: Bool,
+	hasShadow: Bool,
+	shadowBuf: List[F32],
+	shadowSize: I64,
+	lightVp: vecmath.Mat4,
+	shadowBias: F32,
+	shadowPcf3x3: Bool,
+	enableFog: Bool,
+	enableBilinear: Bool,
+	var depthBuf: List[F32],
+	var colorBuf: List[U32]
+) {
+	let wf = w as F32
+	let hf = h as F32
+	let invW0 = 1.0f32 / v0.cw
+	let invW1 = 1.0f32 / v1.cw
+	let invW2 = 1.0f32 / v2.cw
+	let sx0 = (v0.cx * invW0 * 0.5f32 + 0.5f32) * wf
+	let sy0 = (0.5f32 - v0.cy * invW0 * 0.5f32) * hf
+	let sx1 = (v1.cx * invW1 * 0.5f32 + 0.5f32) * wf
+	let sy1 = (0.5f32 - v1.cy * invW1 * 0.5f32) * hf
+	let sx2 = (v2.cx * invW2 * 0.5f32 + 0.5f32) * wf
+	let sy2 = (0.5f32 - v2.cy * invW2 * 0.5f32) * hf
+
+	let signedArea = EdgeFn(sx0, sy0, sx1, sy1, sx2, sy2)
+	if signedArea > -1e-5f32 && signedArea < 1e-5f32 {
+		return
+	}
+	var a = v0
+	var ax = sx0
+	var ay = sy0
+	var invWa = invW0
+	var b = v1
+	var bx = sx1
+	var by = sy1
+	var invWb = invW1
+	var c = v2
+	var cx = sx2
+	var cy = sy2
+	var invWc = invW2
+	let isBackface = signedArea < 0.0f32
+	if isBackface {
+		if !doubleSided {
+			return
+		}
+		let tv = b
+		b = c
+		c = tv
+		let tx = bx
+		bx = cx
+		cx = tx
+		let ty = by
+		by = cy
+		cy = ty
+		let tw = invWb
+		invWb = invWc
+		invWc = tw
+	}
+	let area = EdgeFn(ax, ay, bx, by, cx, cy)
+	if area <= 1e-5f32 {
+		return
+	}
+	let invArea = 1.0f32 / area
+	let az = a.cz * invWa
+	let bz = b.cz * invWb
+	let cz = c.cz * invWc
+	let nSign: F32 = if isBackface && doubleSided {
+		-1.0f32
+	} else {
+		1.0f32
+	}
+	let tl0 = IsTopLeftEdge(bx, by, cx, cy)
+	let tl1 = IsTopLeftEdge(cx, cy, ax, ay)
+	let tl2 = IsTopLeftEdge(ax, ay, bx, by)
+
+	let minXi = math.ClampI64(math.Floor(math.Min(ax as F64, math.Min(bx as F64, cx as F64))) as I64, 0, w - 1)
+	let maxXi = math.ClampI64(math.Ceil(math.Max(ax as F64, math.Max(bx as F64, cx as F64))) as I64, 0, w - 1)
+	let minYi = math.ClampI64(math.Floor(math.Min(ay as F64, math.Min(by as F64, cy as F64))) as I64, 0, h - 1)
+	let maxYi = math.ClampI64(math.Ceil(math.Max(ay as F64, math.Max(by as F64, cy as F64))) as I64, 0, h - 1)
+
+	var y = minYi
+	for y <= maxYi {
+		let py = y as F32 + 0.5f32
+		var x = minXi
+		for x <= maxXi {
+			let px = x as F32 + 0.5f32
+			let w0 = EdgeFn(bx, by, cx, cy, px, py)
+			let w1 = EdgeFn(cx, cy, ax, ay, px, py)
+			let w2 = EdgeFn(ax, ay, bx, by, px, py)
+			let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
+			let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
+			let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
+			if in0 && in1 && in2 {
+				let l0 = w0 * invArea
+				let l1 = w1 * invArea
+				let l2 = w2 * invArea
+				let z = l0 * az + l1 * bz + l2 * cz
+				let idx = y * w + x
+				if z >= 0.0f32 && z <= 1.0f32 && z < depthBuf[idx] {
+					let invWp = l0 * invWa + l1 * invWb + l2 * invWc
+					if invWp > 1e-12f32 {
+						let wp = 1.0f32 / invWp
+						let wx = (l0 * a.wx * invWa + l1 * b.wx * invWb + l2 * c.wx * invWc) * wp
+						let wy = (l0 * a.wy * invWa + l1 * b.wy * invWb + l2 * c.wy * invWc) * wp
+						let wz = (l0 * a.wz * invWa + l1 * b.wz * invWb + l2 * c.wz * invWc) * wp
+						let nx = (l0 * a.nx * nSign * invWa + l1 * b.nx * nSign * invWb + l2 * c.nx * nSign * invWc) * wp
+						let ny = (l0 * a.ny * nSign * invWa + l1 * b.ny * nSign * invWb + l2 * c.ny * nSign * invWc) * wp
+						let nz = (l0 * a.nz * nSign * invWa + l1 * b.nz * nSign * invWb + l2 * c.nz * nSign * invWc) * wp
+						let uu = (l0 * a.u * invWa + l1 * b.u * invWb + l2 * c.u * invWc) * wp
+						let vv = (l0 * a.v * invWa + l1 * b.v * invWb + l2 * c.v * invWc) * wp
+						let shaded = ShadeFragment(
+							mat,
+							scene,
+							camPos,
+							wx,
+							wy,
+							wz,
+							nx,
+							ny,
+							nz,
+							uu,
+							vv,
+							receiveShadow,
+							hasShadow,
+							shadowBuf,
+							shadowSize,
+							lightVp,
+							shadowBias,
+							shadowPcf3x3,
+							enableFog,
+							enableBilinear
+						)
+						if transparent {
+							colorBuf.Set(idx, draw2d.AlphaBlendRgba(colorBuf[idx], shaded))
+						} else {
+							colorBuf.Set(idx, shaded)
+							depthBuf.Set(idx, z)
+						}
+					}
+				}
+			}
+			x += 1
+		}
+		y += 1
+	}
+}
+
+@Test
+fun TestDifferential240RandomTrianglesVsReference(t: ^testing.Test) {
+	let w: I64 = 48
+	let h: I64 = 48
+	let sSize: I64 = 32
+	let sSizeF = sSize as F32
+	var scene = Scene3d.New()
+	scene.fog = Fog3d{
+		mode: .Linear{ start: 2.0f32; end: 18.0f32 }
+		color: vecmath.Vec3.New(0.65, 0.72, 0.85)
+	}
+	_ = scene.AddLight(Light3d.Directional{
+		direction: vecmath.Vec3.New(-0.4, -0.9, -0.3)
+		color: vecmath.Vec3.New(1.0, 0.95, 0.9)
+		intensity: 1.8f32
+		castShadow: true
+	})
+	_ = scene.AddLight(Light3d.Point{
+		position: vecmath.Vec3.New(1.8, 2.0, 2.2)
+		color: vecmath.Vec3.New(0.4, 0.7, 1.0)
+		intensity: 2.2f32
+		range: 10.0f32
+	})
+	_ = scene.AddLight(Light3d.Hemisphere{
+		skyColor: vecmath.Vec3.New(0.55, 0.7, 1.0)
+		groundColor: vecmath.Vec3.New(0.25, 0.22, 0.18)
+		intensity: 0.45f32
+	})
+	let texIdx = match scene.AddTexture(MakeDiffTestTexture(16)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add texture")
+			return
+		}
+	}
+	let lightVp = OrthographicZO(-4.0, 4.0, -4.0, 4.0, 0.1, 20.0).Mul(vecmath.Mat4.LookAt(vecmath.Vec3.New(3.0, 6.0, 2.0), vecmath.Vec3.Zero(), vecmath.Vec3.UnitY()))
+	let shadowMat = PreparedShadowMatF32.FromMat4(lightVp)
+	let shadowBuf = MakeSyntheticShadowBuf(sSize)
+	let camPos = vecmath.Vec3.New(0.0, 1.2, 5.5)
+
+	var rng = DiffRng{ state: 0xC0FFEE123456789u64 }
+	var maxAbsDelta: I64 = 0
+	var maxDepthDelta: F32 = 0.0f32
+	var sseSum: F64 = 0.0
+	var channelSamples: I64 = 0
+	var shadedPixels: I64 = 0
+
+	var pcfMode: I64 = 0
+	for pcfMode < 2 {
+		let usePcf = pcfMode == 1
+		var renderer = match SoftRenderer3d.New(SoftRenderConfig{
+			width: w
+			height: h
+			enableShadows: true
+			shadowMapSize: sSize
+			shadowPcf3x3: usePcf
+			enableFog: true
+			enableBilinear: true
+			enableBackfaceCull: true
+		}) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail("new renderer: " + e.ToString())
+				return
+			}
+		}
+		var lights = PreparedFrameLights.New()
+		lights.UpdateFromScene(scene, true)
+
+		var ti: I64 = 0
+		for ti < 120 {
+			let matKind = ti % 6
+			let mat = match matKind {
+				0 => Material3d.Unlit{
+					color: vecmath.Vec4.New(0.9, 0.35, 0.25, 1.0)
+					baseColorTexture: -1i32
+					doubleSided: false
+					transparent: false
+				}
+				1 => Material3d.Unlit{
+					color: vecmath.Vec4.New(0.8, 0.9, 1.0, 0.6)
+					baseColorTexture: texIdx
+					doubleSided: true
+					transparent: true
+				}
+				2 => Material3d.BlinnPhong{
+					baseColor: vecmath.Vec4.New(0.7, 0.8, 0.9, 1.0)
+					specularColor: vecmath.Vec3.New(0.5, 0.5, 0.5)
+					shininess: 24.0f32
+					baseColorTexture: texIdx
+					doubleSided: false
+					transparent: false
+				}
+				3 => Material3d.BlinnPhong{
+					baseColor: vecmath.Vec4.New(0.6, 0.4, 0.3, 0.7)
+					specularColor: vecmath.Vec3.Zero()
+					shininess: 16.0f32
+					baseColorTexture: -1i32
+					doubleSided: true
+					transparent: true
+				}
+				4 => Material3d.PbrLite{
+					baseColor: vecmath.Vec4.New(0.25, 0.75, 0.95, 1.0)
+					metallic: 0.75f32
+					roughness: 0.28f32
+					baseColorTexture: -1i32
+					normalTexture: -1i32
+					doubleSided: false
+					transparent: false
+				}
+				_ => Material3d.PbrLite{
+					baseColor: vecmath.Vec4.New(0.9, 0.85, 0.8, 1.0)
+					metallic: 0.15f32
+					roughness: 0.55f32
+					baseColorTexture: texIdx
+					normalTexture: -1i32
+					doubleSided: true
+					transparent: false
+				}
+			}
+			let doubleSided = mat.IsDoubleSided()
+			let transparent = mat.IsTransparent()
+			let v0 = ClipVert{
+				cx: rng.NextF32(-1.4f32, 1.4f32)
+				cy: rng.NextF32(-1.4f32, 1.4f32)
+				cz: rng.NextF32(0.15f32, 0.85f32)
+				cw: rng.NextF32(1.0f32, 3.0f32)
+				wx: rng.NextF32(-2.2f32, 2.2f32)
+				wy: rng.NextF32(-1.8f32, 1.8f32)
+				wz: rng.NextF32(-2.2f32, 2.2f32)
+				nx: rng.NextF32(-1.0f32, 1.0f32)
+				ny: rng.NextF32(0.1f32, 1.0f32)
+				nz: rng.NextF32(-1.0f32, 1.0f32)
+				u: rng.NextF32(-0.5f32, 1.5f32)
+				v: rng.NextF32(-0.5f32, 1.5f32)
+			}
+			let v1 = ClipVert{
+				cx: rng.NextF32(-1.4f32, 1.4f32)
+				cy: rng.NextF32(-1.4f32, 1.4f32)
+				cz: rng.NextF32(0.15f32, 0.85f32)
+				cw: rng.NextF32(1.0f32, 3.0f32)
+				wx: rng.NextF32(-2.2f32, 2.2f32)
+				wy: rng.NextF32(-1.8f32, 1.8f32)
+				wz: rng.NextF32(-2.2f32, 2.2f32)
+				nx: rng.NextF32(-1.0f32, 1.0f32)
+				ny: rng.NextF32(0.1f32, 1.0f32)
+				nz: rng.NextF32(-1.0f32, 1.0f32)
+				u: rng.NextF32(-0.5f32, 1.5f32)
+				v: rng.NextF32(-0.5f32, 1.5f32)
+			}
+			let v2 = ClipVert{
+				cx: rng.NextF32(-1.4f32, 1.4f32)
+				cy: rng.NextF32(-1.4f32, 1.4f32)
+				cz: rng.NextF32(0.15f32, 0.85f32)
+				cw: rng.NextF32(1.0f32, 3.0f32)
+				wx: rng.NextF32(-2.2f32, 2.2f32)
+				wy: rng.NextF32(-1.8f32, 1.8f32)
+				wz: rng.NextF32(-2.2f32, 2.2f32)
+				nx: rng.NextF32(-1.0f32, 1.0f32)
+				ny: rng.NextF32(0.1f32, 1.0f32)
+				nz: rng.NextF32(-1.0f32, 1.0f32)
+				u: rng.NextF32(-0.5f32, 1.5f32)
+				v: rng.NextF32(-0.5f32, 1.5f32)
+			}
+
+			var refDepth: List[F32] = List[F32].WithCapacity(w * h)
+			var refColor: List[U32] = List[U32].WithCapacity(w * h)
+			var fastColor: List[U32] = List[U32].WithCapacity(w * h)
+			var i: I64 = 0
+			for i < w * h {
+				refDepth.Push(1.0f32)
+				refColor.Push(0x182233FFu32)
+				fastColor.Push(0x182233FFu32)
+				i += 1
+			}
+			ClearF32BufferSimd(var renderer.depthBuf, w * h, 1.0f32)
+
+			RasterizeRefTriangle(
+				v0,
+				v1,
+				v2,
+				w,
+				h,
+				mat,
+				scene,
+				camPos,
+				doubleSided,
+				transparent,
+				true,
+				true,
+				shadowBuf,
+				sSize,
+				lightVp,
+				renderer.config.shadowBias,
+				usePcf,
+				true,
+				true,
+				var refDepth,
+				var refColor
+			)
+
+			var prepMat = PreparedMaterial.FromMaterial(mat, scene.textures, true)
+			var shadowMatMut = shadowMat
+			let dBuf = renderer.depthBuf
+			fixed (dBuf) {
+				fixed (shadowBuf) {
+					fixed (fastColor) {
+						// SAFETY: pinned lists match declared sizes for the synchronous raster call.
+						let dPtr = unsafe { dBuf.AsPtr() }
+						let sPtr = unsafe { shadowBuf.AsPtr() }
+						let cPtr = unsafe { fastColor.AsPtr() }
+						if prepMat.hasTexture {
+							let texPx = scene.textures[prepMat.texIndex].pixels
+							fixed (texPx) {
+								// SAFETY: texPx is pinned for >= prepMat.texW * prepMat.texH elements.
+								let texPtr = unsafe { texPx.AsPtr() }
+								renderer.RasterizeColorTriangleFast(
+									v0,
+									v1,
+									v2,
+									var prepMat,
+									texPtr,
+									var lights,
+									camPos.x as F32,
+									camPos.y as F32,
+									camPos.z as F32,
+									doubleSided,
+									transparent,
+									true,
+									var shadowMatMut,
+									dPtr,
+									sPtr,
+									sSize,
+									sSizeF,
+									cPtr,
+									w
+								)
+							}
+						} else {
+							renderer.RasterizeColorTriangleFast(
+								v0,
+								v1,
+								v2,
+								var prepMat,
+								cPtr,
+								var lights,
+								camPos.x as F32,
+								camPos.y as F32,
+								camPos.z as F32,
+								doubleSided,
+								transparent,
+								true,
+								var shadowMatMut,
+								dPtr,
+								sPtr,
+								sSize,
+								sSizeF,
+								cPtr,
+								w
+							)
+						}
+					}
+				}
+			}
+
+			i = 0
+			for i < w * h {
+				let rc = refColor[i]
+				let fc = fastColor[i]
+				let dRgb = MaxChannelDiffRgb(rc, fc)
+				if dRgb > maxAbsDelta {
+					maxAbsDelta = dRgb
+				}
+				let dr = (draw2d.RgbaToR(rc) as I64 - draw2d.RgbaToR(fc) as I64) as F64
+				let dg = (draw2d.RgbaToG(rc) as I64 - draw2d.RgbaToG(fc) as I64) as F64
+				let db = (draw2d.RgbaToB(rc) as I64 - draw2d.RgbaToB(fc) as I64) as F64
+				sseSum += dr * dr + dg * dg + db * db
+				channelSamples += 3
+				if rc != 0x182233FFu32 {
+					shadedPixels += 1
+				}
+				let dz = math.Abs((refDepth[i] - renderer.depthBuf[i]) as F64) as F32
+				if dz > maxDepthDelta {
+					maxDepthDelta = dz
+				}
+				i += 1
+			}
+			ti += 1
+		}
+		pcfMode += 1
+	}
+
+	let mse = if channelSamples > 0 {
+		sseSum / channelSamples as F64
+	} else {
+		0.0
+	}
+	let psnr = if mse <= 1e-12 {
+		99.0
+	} else {
+		10.0 * math.Log10(255.0 * 255.0 / mse)
+	}
+	t.Assert(shadedPixels > 1000, "expected >1000 shaded pixels across 240 random triangles")
+	t.Assert(maxAbsDelta <= 2, "max |dRGB| exceeded 2: " + maxAbsDelta.ToString())
+	t.Assert(psnr >= 45.0, "PSNR below 45 dB: " + psnr.ToString())
+	t.Assert(maxDepthDelta <= 1e-4f32, "Early-Z depth mismatch: " + maxDepthDelta.ToString())
+}
+
+@Test
+fun TestTopLeftSharedEdgeZeroCracksAndEarlyZ(t: ^testing.Test) {
+	let w: I64 = 64
+	let h: I64 = 64
+	var scene = Scene3d.New()
+	scene.clearColor = 0x000000FFu32
+	let matIdx = match scene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(0.0, 1.0, 0.5, 1.0))) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("mat")
+			return
+		}
+	}
+	let planeIdx = match scene.AddMesh(Mesh3d.Plane(4.0, 4.0, 4, 4)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("plane")
+			return
+		}
+	}
+	let nid = match scene.AddNode("grid", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("node")
+			return
+		}
+	}
+	_ = scene.SetTransform(nid, Transform3d{
+		position: vecmath.Vec3.Zero()
+		rotation: vecmath.Quat.FromEuler(1.15, 0.25, 0.0)
+		scale: vecmath.Vec3.One()
+	})
+	_ = scene.AttachMesh(nid, planeIdx, matIdx)
+
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 0.0, 3.2)
+		target: vecmath.Vec3.Zero()
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 0.9
+			aspect: 1.0
+			zNear: 0.1
+			zFar: 20.0
+		}
+	}
+	var renderer = match SoftRenderer3d.New(SoftRenderConfig{
+		width: w
+		height: h
+		enableShadows: false
+		enableFog: false
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("new renderer: " + e.ToString())
+			return
+		}
+	}
+	var backing: List[U32] = []
+	var surf = MakeSurface(w, h, var backing)
+	match renderer.RenderScene(var scene, cam, var surf) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("RenderScene: " + e.ToString())
+			return
+		}
+	}
+	// Interior region around center must have zero black background cracks between shared edges.
+	var cracks: I64 = 0
+	var y: I64 = 24
+	for y < 40 {
+		var x: I64 = 24
+		for x < 40 {
+			if surf.GetPixel(x, y) == 0x000000FFu32 {
+				cracks += 1
+			}
+			x += 1
+		}
+		y += 1
+	}
+	t.Assert(cracks == 0, "Top-Left shared edge cracks detected: " + cracks.ToString())
+
+	// Early-Z sanity: closer plane must strictly win over farther plane regardless of draw order.
+	var zScene = Scene3d.New()
+	zScene.clearColor = 0x000000FFu32
+	let redMat = match zScene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(1.0, 0.0, 0.0, 1.0))) {
+		.Ok(v) => v
+		.Err(_) => -1i32
+	}
+	let blueMat = match zScene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(0.0, 0.0, 1.0, 1.0))) {
+		.Ok(v) => v
+		.Err(_) => -1i32
+	}
+	let quad = match zScene.AddMesh(Mesh3d.Plane(3.0, 3.0, 1, 1)) {
+		.Ok(v) => v
+		.Err(_) => -1i32
+	}
+	let nearNode = match zScene.AddNode("near", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => NodeId.Invalid()
+	}
+	let farNode = match zScene.AddNode("far", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => NodeId.Invalid()
+	}
+	let rot = vecmath.Quat.FromEuler(1.57079632679, 0.0, 0.0)
+	_ = zScene.SetTransform(nearNode, Transform3d{
+		position: vecmath.Vec3.New(0.0, 0.0, 1.0)
+		rotation: rot
+		scale: vecmath.Vec3.One()
+	})
+	_ = zScene.SetTransform(farNode, Transform3d{
+		position: vecmath.Vec3.New(0.0, 0.0, -1.0)
+		rotation: rot
+		scale: vecmath.Vec3.One()
+	})
+	_ = zScene.AttachMesh(nearNode, quad, redMat)
+	_ = zScene.AttachMesh(farNode, quad, blueMat)
+	match renderer.RenderScene(var zScene, cam, var surf) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("zScene RenderScene: " + e.ToString())
+			return
+		}
+	}
+	let centerPx = surf.GetPixel(32, 32)
+	t.Assert(
+		draw2d.RgbaToR(centerPx) == 255u8 && draw2d.RgbaToB(centerPx) == 0u8,
+		"Early-Z failed: near red plane must win"
+	)
+}
+
+@Test
+fun TestShadowDepthPositionsOnlyConsistent(t: ^testing.Test) {
+	let w: I64 = 128
+	let h: I64 = 96
+	var scene = Scene3d.New()
+	_ = scene.AddLight(Light3d.Directional{
+		direction: vecmath.Vec3.New(-0.35, -1.0, -0.25)
+		color: vecmath.Vec3.One()
+		intensity: 2.0f32
+		castShadow: true
+	})
+	let sphereMat = match scene.AddMaterial(Material3d.DefaultPbrLite(vecmath.Vec4.New(0.25, 0.72, 0.96, 1.0), 0.6f32, 0.3f32)) {
+		.Ok(v) => v
+		.Err(_) => -1i32
+	}
+	let floorMat = match scene.AddMaterial(Material3d.DefaultBlinnPhong(vecmath.Vec4.New(0.85, 0.85, 0.85, 1.0), 12.0f32)) {
+		.Ok(v) => v
+		.Err(_) => -1i32
+	}
+	let sphereIdx = match scene.AddMesh(Mesh3d.Sphere(0.9, 16, 16)) {
+		.Ok(v) => v
+		.Err(_) => -1i32
+	}
+	let floorIdx = match scene.AddMesh(Mesh3d.Plane(8.0, 8.0, 2, 2)) {
+		.Ok(v) => v
+		.Err(_) => -1i32
+	}
+	let sn = match scene.AddNode("s", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => NodeId.Invalid()
+	}
+	let fnid = match scene.AddNode("f", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => NodeId.Invalid()
+	}
+	_ = scene.SetTransform(sn, Transform3d.FromPosition(vecmath.Vec3.New(0.0, 1.1, 0.0)))
+	_ = scene.AttachMesh(sn, sphereIdx, sphereMat)
+	_ = scene.AttachMesh(fnid, floorIdx, floorMat)
+
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 2.5, 5.0)
+		target: vecmath.Vec3.New(0.0, 0.5, 0.0)
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 0.85
+			aspect: w as F64 / h as F64
+			zNear: 0.1
+			zFar: 50.0
+		}
+	}
+	var rOn = match SoftRenderer3d.New(SoftRenderConfig{
+		width: w
+		height: h
+		enableShadows: true
+		shadowMapSize: 128
+		shadowPcf3x3: true
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("rOn: " + e.ToString())
+			return
+		}
+	}
+	var rOff = match SoftRenderer3d.New(SoftRenderConfig{ width: w; height: h; enableShadows: false }) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("rOff: " + e.ToString())
+			return
+		}
+	}
+	var bOn: List[U32] = []
+	var bOff: List[U32] = []
+	var sOn = MakeSurface(w, h, var bOn)
+	var sOff = MakeSurface(w, h, var bOff)
+	match rOn.RenderScene(var scene, cam, var sOn) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("rOn render: " + e.ToString())
+			return
+		}
+	}
+	match rOff.RenderScene(var scene, cam, var sOff) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("rOff render: " + e.ToString())
+			return
+		}
+	}
+	var darkerPixels: I64 = 0
+	var i: I64 = 0
+	for i < w * h {
+		if Luma(bOn[i]) + 20.0 < Luma(bOff[i]) {
+			darkerPixels += 1
+		}
+		i += 1
+	}
+	t.Assert(darkerPixels > 40, "expected cast shadow pixels on floor, got " + darkerPixels.ToString())
+}
