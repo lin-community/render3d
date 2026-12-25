@@ -1,0 +1,91 @@
+//! Damped spherical orbit camera controller for `Camera3d`.
+
+import core.math
+import vecmath
+
+/// Interactive orbit camera controller supporting damped rotation, panning, and zoom.
+pub struct OrbitControls {
+	pub target: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub radius: F64 = 5.0
+	pub azimuth: F64 = 0.0
+	pub polar: F64 = 1.1
+	pub minRadius: F64 = 0.5
+	pub maxRadius: F64 = 200.0
+	pub minPolar: F64 = 0.05
+	pub maxPolar: F64 = 3.09
+	pub damping: F64 = 0.12
+	pub rotateSpeed: F64 = 0.006
+	pub panSpeed: F64 = 0.002
+	pub zoomSpeed: F64 = 0.1
+	velAzimuth: F64 = 0.0
+	velPolar: F64 = 0.0
+	velRadius: F64 = 0.0
+	velPan: vecmath.Vec3 = vecmath.Vec3.Zero()
+}
+
+def OrbitControls {
+	pub fun New(target: vecmath.Vec3, radius: F64) -> OrbitControls {
+		let clamped = math.Clamp(radius, 0.5, 200.0)
+		OrbitControls{ target: target; radius: clamped }
+	}
+
+	pub fun OnRotate(var self, deltaX: F64, deltaY: F64) {
+		self.velAzimuth = self.velAzimuth - deltaX * self.rotateSpeed
+		self.velPolar = self.velPolar - deltaY * self.rotateSpeed
+	}
+
+	pub fun OnPan(var self, deltaX: F64, deltaY: F64, cameraUp: vecmath.Vec3) {
+		let sinP = math.Sin(self.polar)
+		let cosP = math.Cos(self.polar)
+		let sinA = math.Sin(self.azimuth)
+		let cosA = math.Cos(self.azimuth)
+		let offset = vecmath.Vec3.New(sinP * sinA, cosP, sinP * cosA)
+		let forward = offset.Neg().Normalize()
+		var up = cameraUp.Normalize()
+		if up.LenSq() <= 1e-12 {
+			up = vecmath.Vec3.UnitY()
+		}
+		var right = forward.Cross(up).Normalize()
+		if right.LenSq() <= 1e-12 {
+			right = vecmath.Vec3.UnitX()
+		}
+		let orthoUp = right.Cross(forward).Normalize()
+		let scale = self.radius * self.panSpeed
+		let pan = right.Scale(-deltaX * scale).Add(orthoUp.Scale(deltaY * scale))
+		self.velPan = self.velPan.Add(pan)
+	}
+
+	pub fun OnZoom(var self, wheelDelta: F64) {
+		self.velRadius = self.velRadius - wheelDelta * self.zoomSpeed * math.Max(self.radius, 0.25)
+	}
+
+	pub fun Update(var self, dtSec: F64, var camera: Camera3d) {
+		let dt = math.Clamp(dtSec, 0.0, 0.1)
+		let factor = if self.damping <= 0.0 {
+			1.0
+		} else {
+			let base = 1.0 - math.Clamp(self.damping, 0.0, 0.99)
+			let steps = dt * 60.0
+			1.0 - math.Pow(base, math.Max(steps, 1.0))
+		}
+
+		self.azimuth = self.azimuth + self.velAzimuth * factor
+		self.polar = math.Clamp(self.polar + self.velPolar * factor, self.minPolar, self.maxPolar)
+		self.radius = math.Clamp(self.radius + self.velRadius * factor, self.minRadius, self.maxRadius)
+		self.target = self.target.Add(self.velPan.Scale(factor))
+
+		let retain = 1.0 - factor
+		self.velAzimuth = self.velAzimuth * retain
+		self.velPolar = self.velPolar * retain
+		self.velRadius = self.velRadius * retain
+		self.velPan = self.velPan.Scale(retain)
+
+		let sinP = math.Sin(self.polar)
+		let cosP = math.Cos(self.polar)
+		let sinA = math.Sin(self.azimuth)
+		let cosA = math.Cos(self.azimuth)
+		let eyeOffset = vecmath.Vec3.New(self.radius * sinP * sinA, self.radius * cosP, self.radius * sinP * cosA)
+		camera.eye = self.target.Add(eyeOffset)
+		camera.target = self.target
+	}
+}

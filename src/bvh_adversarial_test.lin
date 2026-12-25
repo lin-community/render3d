@@ -1,0 +1,391 @@
+//! Layer 3 `--race` concurrent BVH queries (placed first per charter C19),
+//! BVH vs brute-force 500-ray differential test, Layer 2 adversarial matrix, and 10k-tri stress test.
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import draw2d
+import image
+import std.testing
+import vecmath
+
+fun NextLcg(var state: U64) -> F64 {
+	state = state * 6364136223846793005u64 + 1442695040888963407u64
+	((state >> 33u64) & 0xFFFFFFu64) as F64 / 16777215.0
+}
+
+fun BruteForceRaycast(mesh: Mesh3d, ray: vecmath.Ray3, maxDist: F64) -> ?F64 {
+	let d = ray.dir.Normalize()
+	if d.LenSq() <= 1e-12 {
+		return .None
+	}
+	var best = maxDist
+	var hit = false
+	let tc = mesh.TriangleCount()
+	var ti: I64 = 0
+	for ti < tc {
+		let i0 = mesh.indices[ti * 3] as I64
+		let i1 = mesh.indices[ti * 3 + 1] as I64
+		let i2 = mesh.indices[ti * 3 + 2] as I64
+		let v0 = vecmath.Vec3.New(
+			mesh.positions[i0 * 3] as F64,
+			mesh.positions[i0 * 3 + 1] as F64,
+			mesh.positions[i0 * 3 + 2] as F64
+		)
+		let v1 = vecmath.Vec3.New(
+			mesh.positions[i1 * 3] as F64,
+			mesh.positions[i1 * 3 + 1] as F64,
+			mesh.positions[i1 * 3 + 2] as F64
+		)
+		let v2 = vecmath.Vec3.New(
+			mesh.positions[i2 * 3] as F64,
+			mesh.positions[i2 * 3 + 1] as F64,
+			mesh.positions[i2 * 3 + 2] as F64
+		)
+		let e1 = v1.Sub(v0)
+		let e2 = v2.Sub(v0)
+		if e1.Cross(e2).LenSq() <= 1e-24 {
+			ti += 1
+			continue
+		}
+		let h = d.Cross(e2)
+		let a = e1.Dot(h)
+		if a > -1e-12 && a < 1e-12 {
+			ti += 1
+			continue
+		}
+		let f = 1.0 / a
+		let s = ray.origin.Sub(v0)
+		let u = f * s.Dot(h)
+		if u < 0.0 || u > 1.0 {
+			ti += 1
+			continue
+		}
+		let q = s.Cross(e1)
+		let v = f * d.Dot(q)
+		if v < 0.0 || u + v > 1.0 {
+			ti += 1
+			continue
+		}
+		let t = f * e2.Dot(q)
+		if t >= 1e-9 && t <= best {
+			best = t
+			hit = true
+		}
+		ti += 1
+	}
+	if hit { .Some(best) } else { .None }
+}
+
+@Test
+fun TestRaceBvhConcurrentQueries(t: ^testing.Test) {
+	let sphere = Mesh3d.Sphere(1.5, 20, 14)
+	let bvh = match Bvh3d.BuildFromMesh(sphere, NodeId{ index: 0i32; generation: 0u32 }, 0i32, vecmath.Mat4.Identity()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildFromMesh: " + e.ToString())
+			return
+		}
+	}
+	var tasks: List[Task[I64]] = []
+	var g: I64 = 0
+	for g < 4 {
+		let workerId = g
+		tasks.Push(spawn {
+			var seed = 0x9E3779B97F4A7C15u64 ^ workerId as U64 * 1000003u64
+			var hits: I64 = 0
+			var i: I64 = 0
+			for i < 250 {
+				let ox = NextLcg(var seed) * 2.0 - 1.0
+				let oy = NextLcg(var seed) * 2.0 - 1.0
+				let ray = vecmath.Ray3.New(vecmath.Vec3.New(ox, oy, 5.0), vecmath.Vec3.New(0.0, 0.0, -1.0))
+				if bvh.Raycast(ray, 20.0).hit {
+					hits += 1
+				}
+				match bvh.OverlapSphere(vecmath.BoundingSphere.New(vecmath.Vec3.New(ox, oy, 0.0), 0.6)) {
+					.Some(_) => hits += 1
+					.None => {}
+				}
+				i += 1
+			}
+			hits
+		})
+		g += 1
+	}
+	var totalHits: I64 = 0
+	var r: I64 = 0
+	for r < tasks.Len() {
+		totalHits += tasks[r].Join()
+		r += 1
+	}
+	t.Assert(totalHits > 0, "expected concurrent BVH hits")
+}
+
+@Test
+fun TestDifferentialBvhVsBruteForce500Rays(t: ^testing.Test) {
+	let mesh = Mesh3d.Sphere(1.5, 25, 10)
+	t.Assert(mesh.TriangleCount() >= 450, "expected >=450 triangles")
+	let bvh = match Bvh3d.BuildFromMesh(mesh, NodeId{ index: 0i32; generation: 0u32 }, 0i32, vecmath.Mat4.Identity()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildFromMesh: " + e.ToString())
+			return
+		}
+	}
+	var seed: U64 = 0xCAFEBABE12345678u64
+	var hitCount: I64 = 0
+	var i: I64 = 0
+	for i < 500 {
+		let ox = NextLcg(var seed) * 6.0 - 3.0
+		let oy = NextLcg(var seed) * 6.0 - 3.0
+		let oz = NextLcg(var seed) * 6.0 - 3.0
+		let dx = NextLcg(var seed) * 2.0 - 1.0
+		let dy = NextLcg(var seed) * 2.0 - 1.0
+		let dz = NextLcg(var seed) * 2.0 - 1.0
+		let ray = vecmath.Ray3.New(vecmath.Vec3.New(ox, oy, oz), vecmath.Vec3.New(dx, dy, dz))
+		let bvhHit = bvh.Raycast(ray, 50.0)
+		let refHit = BruteForceRaycast(mesh, ray, 50.0)
+		match refHit {
+			.Some(refDist) => {
+				t.Assert(bvhHit.hit, "BVH missed ray hit by brute force")
+				t.Assert(math.Abs(bvhHit.distance - refDist) <= 1e-9, "BVH distance mismatch")
+				hitCount += 1
+			}
+			.None => {
+				t.Assert(!bvhHit.hit, "BVH hit ray missed by brute force")
+			}
+		}
+		i += 1
+	}
+	t.Assert(hitCount > 50, "expected >50 ray hits")
+}
+
+@Test
+fun TestBvhSlideSphereAndCapsule(t: ^testing.Test) {
+	let wall = Mesh3d.Box(4.0, 4.0, 0.2)
+	let bvh = match Bvh3d.BuildFromMesh(wall, NodeId{ index: 0i32; generation: 0u32 }, 0i32, vecmath.Mat4.Identity()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pushed = bvh.SlideSphere(vecmath.Vec3.New(0.0, 0.0, 0.8), 0.5, vecmath.Vec3.New(0.2, 0.0, -0.5), 6)
+	t.Assert(pushed.z >= 0.59, "SlideSphere should push clear of wall")
+	let cap = vecmath.Capsule3.New(vecmath.Vec3.New(0.0, -0.3, 0.8), vecmath.Vec3.New(0.0, 0.3, 0.8), 0.5)
+	let capPushed = bvh.SlideCapsule(cap, vecmath.Vec3.New(0.1, 0.0, -0.5), 6)
+	t.Assert(capPushed.z >= 0.59, "SlideCapsule should push clear of wall")
+}
+
+@Test
+fun TestAdversarialLimitsAndMalformedInputs(t: ^testing.Test) {
+	var lim = Render3dLimits.Default()
+	lim.maxNodes = 2
+	lim.maxDepth = 2
+	var sc = match Scene3d.NewWithLimits(lim) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let n0 = match sc.AddNode("n0", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("n0")
+			return
+		}
+	}
+	let n1 = match sc.AddNode("n1", n0) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("n1")
+			return
+		}
+	}
+	match sc.AddNode("n2", NodeId.Invalid()) {
+		.Ok(_) => t.Fail("expected maxNodes LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+	lim.maxNodes = 10
+	var sc2 = match Scene3d.NewWithLimits(lim) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let d0 = match sc2.AddNode("d0", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("d0")
+			return
+		}
+	}
+	let d1 = match sc2.AddNode("d1", d0) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("d1")
+			return
+		}
+	}
+	match sc2.AddNode("d2", d1) {
+		.Ok(_) => t.Fail("expected maxDepth LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+	_ = n1
+
+	match Mesh3d.Create("bad1", [0.0f32, 0.0f32, 0.0f32], [], [], [0u32, 0u32], Render3dLimits.Default()) {
+		.Ok(_) => t.Fail("expected InvalidGeometry for bad index len")
+		.Err(e) => t.Assert(e.kind == .InvalidGeometry, "expected InvalidGeometry")
+	}
+	match Mesh3d.Create("bad2", [0.0f32, 0.0f32, 0.0f32], [], [], [0u32, 1u32, 0u32], Render3dLimits.Default()) {
+		.Ok(_) => t.Fail("expected InvalidGeometry for OOB index")
+		.Err(e) => t.Assert(e.kind == .InvalidGeometry, "expected InvalidGeometry")
+	}
+
+	let bigImg = image.Image{ width: 5000; height: 5000; pixels: [] }
+	match Texture3d.FromImage(bigImg, Render3dLimits.Default()) {
+		.Ok(_) => t.Fail("expected LimitExceeded for huge texture")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+
+	let emptyF32: List[F32] = []
+	var dstP: List[F32] = [0.0f32, 0.0f32, 0.0f32]
+	var dstN: List[F32] = [0.0f32, 0.0f32, 0.0f32]
+	let idMat: List[F32] = [
+		1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32
+	]
+	match ApplySkinningInto(
+		[1.0f32, 2.0f32, 3.0f32].AsSlice(),
+		emptyF32.AsSlice(),
+		[5u16, 0u16, 0u16, 0u16].AsSlice(),
+		[1.0f32, 0.0f32, 0.0f32, 0.0f32].AsSlice(),
+		idMat.AsSlice(),
+		var dstP,
+		var dstN
+	) {
+		.Ok(_) => t.Fail("expected SkinningError for OOB joint index")
+		.Err(e) => t.Assert(e.kind == .SkinningError, "expected SkinningError")
+	}
+	match ApplySkinningInto(
+		[1.0f32, 2.0f32, 3.0f32].AsSlice(),
+		emptyF32.AsSlice(),
+		[0u16, 0u16, 0u16].AsSlice(),
+		[1.0f32, 0.0f32, 0.0f32, 0.0f32].AsSlice(),
+		idMat.AsSlice(),
+		var dstP,
+		var dstN
+	) {
+		.Ok(_) => t.Fail("expected SkinningError for mismatched joints len")
+		.Err(e) => t.Assert(e.kind == .SkinningError, "expected SkinningError")
+	}
+
+	let shortBuf: List[U8] = [0x4Cu8, 0x57u8, 0x47u8]
+	match ParseLwg3Header(shortBuf.AsSlice(), 1024) {
+		.Ok(_) => t.Fail("expected truncated header error")
+		.Err(e) => t.Assert(e.kind == .OutOfBounds, "expected OutOfBounds")
+	}
+	let badMagic: List[U8] = [
+		0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+	]
+	match ParseLwg3Header(badMagic.AsSlice(), 1024) {
+		.Ok(_) => t.Fail("expected invalid magic error")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument")
+	}
+	let hugePayload: List[U8] = [
+		0x4Cu8, 0x57u8, 0x47u8, 0x33u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8,
+		0xFFu8, 0x0Fu8
+	]
+	match ParseLwg3Header(hugePayload.AsSlice(), 1024) {
+		.Ok(_) => t.Fail("expected payload LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded")
+	}
+}
+
+@Test
+fun TestStress10kTrianglesSoftRender3Frames(t: ^testing.Test) {
+	let w: I64 = 320
+	let h: I64 = 180
+	var scene = Scene3d.New()
+	_ = scene.AddLight(Light3d.Directional{
+		direction: vecmath.Vec3.New(-0.5, -1.0, -0.5)
+		color: vecmath.Vec3.One()
+		intensity: 1.5f32
+		castShadow: false
+	})
+	let matIdx = match scene.AddMaterial(Material3d.DefaultBlinnPhong(vecmath.Vec4.New(0.2, 0.7, 0.9, 1.0), 32.0f32)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("mat")
+			return
+		}
+	}
+	let sphereIdx = match scene.AddMesh(Mesh3d.Sphere(0.7, 50, 20)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("sphere")
+			return
+		}
+	}
+	var k: I64 = 0
+	for k < 5 {
+		let nid = match scene.AddNode("s", NodeId.Invalid()) {
+			.Ok(v) => v
+			.Err(_) => {
+				t.Fail("node")
+				return
+			}
+		}
+		_ = scene.SetTransform(nid, Transform3d.FromPosition(vecmath.Vec3.New((k - 2) as F64 * 1.4, 0.0, 0.0)))
+		_ = scene.AttachMesh(nid, sphereIdx, matIdx)
+		k += 1
+	}
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 1.2, 6.5)
+		target: vecmath.Vec3.Zero()
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 0.8
+			aspect: w as F64 / h as F64
+			zNear: 0.1
+			zFar: 50.0
+		}
+	}
+	var renderer = match SoftRenderer3d.New(SoftRenderConfig{ width: w; height: h; enableShadows: false }) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let backing: List[U32] = List[U32].WithCapacity(w * h)
+	var i: I64 = 0
+	for i < w * h {
+		backing.Push(0u32)
+		i += 1
+	}
+	fixed (backing) {
+		// SAFETY: backing holds w * h elements for the 3-frame render loop.
+		var surf = unsafe { draw2d.SurfaceRgba.FromRaw(backing.AsPtr(), w * h, w, h) }
+		var f: I64 = 0
+		for f < 3 {
+			match renderer.RenderScene(var scene, cam, var surf) {
+				.Ok(_) => {}
+				.Err(e) => {
+					t.Fail("RenderScene stress: " + e.ToString())
+					return
+				}
+			}
+			t.Assert(renderer.LastTrianglesRendered() > 1000, "expected >1000 triangles rendered")
+			f += 1
+		}
+	}
+	let db = renderer.DepthBuffer()
+	i = 0
+	for i < db.Len() {
+		let d = db[i]
+		t.Assert(d == d && d >= 0.0f32 && d <= 1.0f32, "depth out of [0,1] or NaN")
+		i += 1
+	}
+}

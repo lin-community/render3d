@@ -1,0 +1,605 @@
+//! Golden-render assertions for `SoftRenderer3d` (128x96) and Differential tests
+//! for SIMD kernels (`TransformVerticesSoaSimd`, `ClearF32BufferSimd`) and near-plane clipping.
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import draw2d
+import std.testing
+import vecmath
+
+fun MakeSurface(w: I64, h: I64, var backing: List[U32]) -> draw2d.SurfaceRgba {
+	let n = w * h
+	backing.Clear()
+	var i: I64 = 0
+	for i < n {
+		backing.Push(0u32)
+		i += 1
+	}
+	fixed (backing) {
+		// SAFETY: backing is valid for n elements for the synchronous test render call.
+		return unsafe { draw2d.SurfaceRgba.FromRaw(backing.AsPtr(), n, w, h) }
+	}
+}
+
+fun Luma(c: U32) -> F64 {
+	0.299 * draw2d.RgbaToR(c) as F64 + 0.587 * draw2d.RgbaToG(c) as F64 + 0.114 * draw2d.RgbaToB(c) as F64
+}
+
+fun MakeCheckerTexture(size: I64) -> Texture3d {
+	var px: List[U32] = List[U32].WithCapacity(size * size)
+	var y: I64 = 0
+	for y < size {
+		var x: I64 = 0
+		for x < size {
+			let cell = x / (size / 4) + y / (size / 4) & 1
+			px.Push(if cell == 0 {
+				0xFFFFFFFFu32
+			} else {
+				0x101010FFu32
+			})
+			x += 1
+		}
+		y += 1
+	}
+	Texture3d{
+		width: size
+		height: size
+		pixels: px
+		repeatWrap: true
+		linearFilter: false
+	}
+}
+
+@Test
+fun TestGoldenCheckerboardPerspectiveCorrection(t: ^testing.Test) {
+	let w: I64 = 128
+	let h: I64 = 96
+	var scene = Scene3d.New()
+	let texIdx = match scene.AddTexture(MakeCheckerTexture(8)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("tex")
+			return
+		}
+	}
+	let matIdx = match scene.AddMaterial(Material3d.Unlit{
+		color: vecmath.Vec4.One()
+		baseColorTexture: texIdx
+		doubleSided: true
+		transparent: false
+	}) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("mat")
+			return
+		}
+	}
+	let planeIdx = match scene.AddMesh(Mesh3d.Plane(6.0, 10.0, 1, 1)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("plane")
+			return
+		}
+	}
+	let nid = match scene.AddNode("floor", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("node")
+			return
+		}
+	}
+	_ = scene.AttachMesh(nid, planeIdx, matIdx)
+
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 1.5, 6.0)
+		target: vecmath.Vec3.New(0.0, 0.0, -2.0)
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 0.9
+			aspect: w as F64 / h as F64
+			zNear: 0.2
+			zFar: 50.0
+		}
+	}
+	var renderer = match SoftRenderer3d.New(SoftRenderConfig{ width: w; height: h; enableShadows: false }) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("new renderer: " + e.ToString())
+			return
+		}
+	}
+	var backing: List[U32] = []
+	var surf = MakeSurface(w, h, var backing)
+	match renderer.RenderScene(var scene, cam, var surf) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("RenderScene: " + e.ToString())
+			return
+		}
+	}
+	// Sample centerline x=64 across visible rows; perspective checkerboard alternates cleanly
+	var transitions: I64 = 0
+	var hasPrev = false
+	var prevBright = false
+	var y: I64 = 20
+	for y < 96 {
+		let px = surf.GetPixel(64, y)
+		if px != scene.clearColor {
+			let bright = Luma(px) > 128.0
+			if !hasPrev {
+				hasPrev = true
+				prevBright = bright
+			} else if bright != prevBright {
+				transitions += 1
+				prevBright = bright
+			}
+		}
+		y += 1
+	}
+	t.Assert(transitions >= 2, "expected >=2 checker transitions, got " + transitions.ToString())
+}
+
+@Test
+fun TestGoldenTopLeftSharedEdgeZeroCracksZeroDoubleBlend(t: ^testing.Test) {
+	let w: I64 = 128
+	let h: I64 = 96
+	var scene = Scene3d.New()
+	scene.clearColor = 0x000000FFu32
+	let matIdx = match scene.AddMaterial(Material3d.Unlit{
+		color: vecmath.Vec4.New(1.0, 0.0, 0.0, 0.5)
+		baseColorTexture: -1
+		doubleSided: false
+		transparent: true
+	}) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("mat")
+			return
+		}
+	}
+	let quadMesh = match Mesh3d.Create(
+		"quad",
+		[
+			-1.0f32, -1.0f32, 0.0f32, 1.0f32, -1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, -1.0f32,
+			1.0f32, 0.0f32
+		],
+		[
+			0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+			1.0f32
+		],
+		[0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32],
+		[0u32, 1u32, 2u32, 0u32, 2u32, 3u32],
+		Render3dLimits.Default()
+	) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let mIdx = match scene.AddMesh(quadMesh) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("mesh")
+			return
+		}
+	}
+	let nid = match scene.AddNode("q", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("node")
+			return
+		}
+	}
+	_ = scene.AttachMesh(nid, mIdx, matIdx)
+
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 0.0, 3.0)
+		target: vecmath.Vec3.Zero()
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 1.0
+			aspect: w as F64 / h as F64
+			zNear: 0.1
+			zFar: 20.0
+		}
+	}
+	var renderer = match SoftRenderer3d.New(SoftRenderConfig{ width: w; height: h; enableShadows: false }) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var backing: List[U32] = []
+	var surf = MakeSurface(w, h, var backing)
+	_ = renderer.RenderScene(var scene, cam, var surf)
+
+	let expected = draw2d.AlphaBlendRgba(0x000000FFu32, 0xFF000080u32)
+	let expectedR = draw2d.RgbaToR(expected) as I64
+	var y: I64 = 40
+	for y < 56 {
+		var x: I64 = 56
+		for x < 72 {
+			let px = surf.GetPixel(x, y)
+			let r = draw2d.RgbaToR(px) as I64
+			// Must be shaded ONCE (no crack -> 0, no double blend -> ~191)
+			t.Assert(math.AbsI64(r - expectedR) <= 2)
+			x += 1
+		}
+		y += 1
+	}
+}
+
+@Test
+fun TestGoldenDirectionalShadowOcclusion(t: ^testing.Test) {
+	let w: I64 = 128
+	let h: I64 = 96
+	var scene = Scene3d.New()
+	scene.ambientColor = vecmath.Vec3.New(0.1, 0.1, 0.1)
+	_ = scene.AddLight(Light3d.Directional{
+		direction: vecmath.Vec3.New(0.0, -1.0, 0.0)
+		color: vecmath.Vec3.One()
+		intensity: 1.0f32
+		castShadow: true
+	})
+	let whiteMat = match scene.AddMaterial(Material3d.DefaultBlinnPhong(vecmath.Vec4.One(), 16.0f32)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("mat")
+			return
+		}
+	}
+	let floorIdx = match scene.AddMesh(Mesh3d.Plane(10.0, 10.0, 2, 2)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("floor")
+			return
+		}
+	}
+	let boxIdx = match scene.AddMesh(Mesh3d.Box(1.5, 1.5, 1.5)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("box")
+			return
+		}
+	}
+	let fnid = match scene.AddNode("floor", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("fnid")
+			return
+		}
+	}
+	let bnid = match scene.AddNode("blocker", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("bnid")
+			return
+		}
+	}
+	_ = scene.AttachMesh(fnid, floorIdx, whiteMat)
+	_ = scene.SetTransform(bnid, Transform3d.FromPosition(vecmath.Vec3.New(0.0, 2.0, 0.0)))
+	_ = scene.AttachMesh(bnid, boxIdx, whiteMat)
+
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 2.5, 6.0)
+		target: vecmath.Vec3.Zero()
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 0.9
+			aspect: w as F64 / h as F64
+			zNear: 0.1
+			zFar: 50.0
+		}
+	}
+	var renderer = match SoftRenderer3d.New(SoftRenderConfig{
+		width: w
+		height: h
+		enableShadows: true
+		shadowMapSize: 256
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var backing: List[U32] = []
+	var surf = MakeSurface(w, h, var backing)
+	_ = renderer.RenderScene(var scene, cam, var surf)
+
+	// Center floor directly under box is shadowed; far left floor is lit
+	let shadowLuma = Luma(surf.GetPixel(64, 52))
+	let litLuma = Luma(surf.GetPixel(18, 52))
+	t.Assert(shadowLuma < litLuma - 40.0)
+}
+
+@Test
+fun TestGoldenTransparentOrderingAndFogAndPbrSpecular(t: ^testing.Test) {
+	let w: I64 = 128
+	let h: I64 = 96
+	// 1. Transparent red over opaque blue
+	var scene = Scene3d.New()
+	let blueMat = match scene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(0.0, 0.0, 1.0, 1.0))) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let redTrans = match scene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(1.0, 0.0, 0.0, 0.5))) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let bIdx = match scene.AddMesh(Mesh3d.Box(2.0, 2.0, 0.2)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let nBack = match scene.AddNode("back", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("n")
+			return
+		}
+	}
+	let nFront = match scene.AddNode("front", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("n")
+			return
+		}
+	}
+	_ = scene.SetTransform(nBack, Transform3d.FromPosition(vecmath.Vec3.New(0.0, 0.0, -1.0)))
+	_ = scene.SetTransform(nFront, Transform3d.FromPosition(vecmath.Vec3.New(0.0, 0.0, 0.0)))
+	_ = scene.AttachMesh(nBack, bIdx, blueMat)
+	_ = scene.AttachMesh(nFront, bIdx, redTrans)
+
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 0.0, 4.0)
+		target: vecmath.Vec3.Zero()
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 0.9
+			aspect: w as F64 / h as F64
+			zNear: 0.1
+			zFar: 50.0
+		}
+	}
+	var renderer = match SoftRenderer3d.New(SoftRenderConfig{ width: w; height: h; enableShadows: false }) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var backing: List[U32] = []
+	var surf = MakeSurface(w, h, var backing)
+	_ = renderer.RenderScene(var scene, cam, var surf)
+
+	let expected = draw2d.AlphaBlendRgba(0x0000FFFFu32, 0xFF000080u32)
+	let got = surf.GetPixel(64, 48)
+	t.Assert(math.AbsI64(draw2d.RgbaToR(got) as I64 - draw2d.RgbaToR(expected) as I64) <= 2, "trans R mismatch")
+	t.Assert(math.AbsI64(draw2d.RgbaToB(got) as I64 - draw2d.RgbaToB(expected) as I64) <= 2, "trans B mismatch")
+
+	// 2. Linear fog attenuation
+	var fogScene = Scene3d.New()
+	fogScene.fog = Fog3d{
+		mode: .Linear{ start: 1.0f32; end: 8.0f32 }
+		color: vecmath.Vec3.New(1.0, 1.0, 1.0)
+	}
+	let blackMat = match fogScene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(0.0, 0.0, 0.0, 1.0))) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let bmIdx = match fogScene.AddMesh(Mesh3d.Box(1.5, 1.5, 0.2)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let nearN = match fogScene.AddNode("near", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("n")
+			return
+		}
+	}
+	let farN = match fogScene.AddNode("far", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("n")
+			return
+		}
+	}
+	_ = fogScene.SetTransform(nearN, Transform3d.FromPosition(vecmath.Vec3.New(-1.2, 0.0, 0.5)))
+	_ = fogScene.SetTransform(farN, Transform3d.FromPosition(vecmath.Vec3.New(1.2, 0.0, -2.0)))
+	_ = fogScene.AttachMesh(nearN, bmIdx, blackMat)
+	_ = fogScene.AttachMesh(farN, bmIdx, blackMat)
+	_ = renderer.RenderScene(var fogScene, cam, var surf)
+	let nearLuma = Luma(surf.GetPixel(40, 48))
+	let farLuma = Luma(surf.GetPixel(84, 48))
+	t.Assert(
+		farLuma > nearLuma + 40.0,
+		"fog far=" + (farLuma as I64).ToString() + " near=" + (nearLuma as I64).ToString()
+	)
+
+	// 3. PbrLite specular peak: smooth metallic sphere highlight > rough diffuse sphere
+	var pbrScene = Scene3d.New()
+	pbrScene.ambientColor = vecmath.Vec3.New(0.05, 0.05, 0.05)
+	_ = pbrScene.AddLight(Light3d.Directional{
+		direction: vecmath.Vec3.New(0.0, 0.0, -1.0)
+		color: vecmath.Vec3.One()
+		intensity: 1.0f32
+		castShadow: false
+	})
+	let sIdx = match pbrScene.AddMesh(Mesh3d.Sphere(1.0, 24, 16)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let smoothMat = match pbrScene.AddMaterial(Material3d.DefaultPbrLite(vecmath.Vec4.One(), 1.0f32, 0.1f32)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let roughMat = match pbrScene.AddMaterial(Material3d.DefaultPbrLite(vecmath.Vec4.One(), 0.0f32, 0.95f32)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("m")
+			return
+		}
+	}
+	let sn = match pbrScene.AddNode("s", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("n")
+			return
+		}
+	}
+	_ = pbrScene.AttachMesh(sn, sIdx, smoothMat)
+	_ = renderer.RenderScene(var pbrScene, cam, var surf)
+	let smoothPeak = Luma(surf.GetPixel(64, 48))
+
+	_ = pbrScene.AttachMesh(sn, sIdx, roughMat)
+	_ = renderer.RenderScene(var pbrScene, cam, var surf)
+	let roughPeak = Luma(surf.GetPixel(64, 48))
+	t.Assert(
+		smoothPeak > roughPeak + 20.0,
+		"pbr smooth=" + (smoothPeak as I64).ToString() + " rough=" + (roughPeak as I64).ToString()
+	)
+}
+
+@Test
+fun TestDifferentialSimdVsScalarUnalignedLengths(t: ^testing.Test) {
+	let lengths: List[I64] = [0, 1, 3, 7, 8, 9, 15, 16, 17, 1025]
+	let mat = vecmath.Mat4.PerspectiveZO(0.8, 1.5, 0.1, 100.0).Mul(vecmath.Mat4.LookAt(vecmath.Vec3.New(2.0, 3.0, 5.0), vecmath.Vec3.Zero(), vecmath.Vec3.UnitY()))
+	var li: I64 = 0
+	for li < lengths.Len() {
+		let n = lengths[li]
+		var sx: List[F32] = List[F32].WithCapacity(n)
+		var sy: List[F32] = List[F32].WithCapacity(n)
+		var sz: List[F32] = List[F32].WithCapacity(n)
+		var dSimdX: List[F32] = List[F32].WithCapacity(n)
+		var dSimdY: List[F32] = List[F32].WithCapacity(n)
+		var dSimdZ: List[F32] = List[F32].WithCapacity(n)
+		var dSimdW: List[F32] = List[F32].WithCapacity(n)
+		var dScalX: List[F32] = List[F32].WithCapacity(n)
+		var dScalY: List[F32] = List[F32].WithCapacity(n)
+		var dScalZ: List[F32] = List[F32].WithCapacity(n)
+		var dScalW: List[F32] = List[F32].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			sx.Push((i * 13 % 97) as F32 * 0.1f32 - 4.0f32)
+			sy.Push((i * 29 % 89) as F32 * 0.1f32 - 3.0f32)
+			sz.Push((i * 7 % 73) as F32 * 0.1f32 - 2.0f32)
+			dSimdX.Push(0.0f32)
+			dSimdY.Push(0.0f32)
+			dSimdZ.Push(0.0f32)
+			dSimdW.Push(0.0f32)
+			dScalX.Push(0.0f32)
+			dScalY.Push(0.0f32)
+			dScalZ.Push(0.0f32)
+			dScalW.Push(0.0f32)
+			i += 1
+		}
+		ClearF32BufferSimd(var dSimdX, n, 0.75f32)
+		ClearF32BufferScalar(var dScalX, n, 0.75f32)
+		i = 0
+		for i < n {
+			t.Assert(dSimdX[i] == dScalX[i])
+			i += 1
+		}
+		TransformVerticesSoaSimd(
+			mat,
+			sx.AsSlice(),
+			sy.AsSlice(),
+			sz.AsSlice(),
+			n,
+			var dSimdX,
+			var dSimdY,
+			var dSimdZ,
+			var dSimdW
+		)
+		TransformVerticesSoaScalar(
+			mat,
+			sx.AsSlice(),
+			sy.AsSlice(),
+			sz.AsSlice(),
+			n,
+			var dScalX,
+			var dScalY,
+			var dScalZ,
+			var dScalW
+		)
+		i = 0
+		for i < n {
+			t.Assert(math.Abs((dSimdX[i] - dScalX[i]) as F64) <= 1e-5)
+			t.Assert(math.Abs((dSimdY[i] - dScalY[i]) as F64) <= 1e-5)
+			t.Assert(math.Abs((dSimdZ[i] - dScalZ[i]) as F64) <= 1e-5)
+			t.Assert(math.Abs((dSimdW[i] - dScalW[i]) as F64) <= 1e-5)
+			i += 1
+		}
+		li += 1
+	}
+}
+
+@Test
+fun TestDifferentialSutherlandHodgmanNearClip(t: ^testing.Test) {
+	let zNearEps: F32 = 1e-3f32
+	var outVerts = EmptyClipArray()
+	var seed: U64 = 0x123456789ABCDEFu64
+	var it: I64 = 0
+	for it < 200 {
+		var vs: Array[ClipVert, 3] = [ZeroClipVert(), ZeroClipVert(), ZeroClipVert()]
+		var k: I64 = 0
+		for k < 3 {
+			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+			let rx = ((seed >> 33u64) & 0xFFFFu64) as F32 / 65535.0f32 * 4.0f32 - 2.0f32
+			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+			let ry = ((seed >> 33u64) & 0xFFFFu64) as F32 / 65535.0f32 * 4.0f32 - 2.0f32
+			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+			let rz = ((seed >> 33u64) & 0xFFFFu64) as F32 / 65535.0f32 * 4.0f32 - 2.0f32
+			seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+			let rw = ((seed >> 33u64) & 0xFFFFu64) as F32 / 65535.0f32 * 4.0f32 - 1.5f32
+			vs[k] = ClipVert{
+				cx: rx
+				cy: ry
+				cz: rz
+				cw: rw
+				wx: rx
+				wy: ry
+				wz: rz
+				nx: 0.0f32
+				ny: 1.0f32
+				nz: 0.0f32
+				u: 0.5f32
+				v: 0.5f32
+			}
+			k += 1
+		}
+		let nc = ClipTriangleNearZO(vs[0], vs[1], vs[2], zNearEps, var outVerts)
+		t.Assert(nc == 0 || (nc >= 3 && nc <= 5))
+		var oi: I64 = 0
+		for oi < nc {
+			t.Assert(outVerts[oi].cz >= -1e-6f32)
+			t.Assert(outVerts[oi].cw >= zNearEps - 1e-6f32)
+			oi += 1
+		}
+		it += 1
+	}
+}

@@ -1,0 +1,493 @@
+//! glTF 2.0 scene importer (`FromGltfScene`) and CPU Linear Blend Skinning (`ApplySkinningInto`).
+
+import core.math
+import gltf
+import image
+import vecmath
+
+@NoGC
+fun IsFiniteF32G(x: F32) -> Bool {
+	math.IsFinite(x as F64)
+}
+
+fun Mat4FromGltfF32(m: List[F32]) -> vecmath.Mat4 {
+	if m.Len() != 16 {
+		return vecmath.Mat4.Identity()
+	}
+	vecmath.Mat4.FromArray([
+		m[0] as F64, m[1] as F64, m[2] as F64, m[3] as F64, m[4] as F64, m[5] as F64, m[6] as F64,
+		m[7] as F64, m[8] as F64, m[9] as F64, m[10] as F64, m[11] as F64, m[12] as F64,
+		m[13] as F64, m[14] as F64, m[15] as F64
+	])
+}
+
+fun QuatFromMat3(m: vecmath.Mat3) -> vecmath.Quat {
+	let m00 = m.m[0]
+	let m10 = m.m[1]
+	let m20 = m.m[2]
+	let m01 = m.m[3]
+	let m11 = m.m[4]
+	let m21 = m.m[5]
+	let m02 = m.m[6]
+	let m12 = m.m[7]
+	let m22 = m.m[8]
+	let trace = m00 + m11 + m22
+	if trace > 0.0 {
+		let s = math.Sqrt(trace + 1.0) * 2.0
+		return vecmath.Quat.New((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s).Normalize()
+	} else if m00 > m11 && m00 > m22 {
+		let s = math.Sqrt(1.0 + m00 - m11 - m22) * 2.0
+		return vecmath.Quat.New(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).Normalize()
+	} else if m11 > m22 {
+		let s = math.Sqrt(1.0 + m11 - m00 - m22) * 2.0
+		return vecmath.Quat.New((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s).Normalize()
+	}
+	let s = math.Sqrt(1.0 + m22 - m00 - m11) * 2.0
+	vecmath.Quat.New((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s).Normalize()
+}
+
+fun DecomposeLocalMatrix(m: vecmath.Mat4) -> Transform3d {
+	let pos = vecmath.Vec3.New(m.m[12], m.m[13], m.m[14])
+	let c0 = vecmath.Vec3.New(m.m[0], m.m[1], m.m[2])
+	let c1 = vecmath.Vec3.New(m.m[4], m.m[5], m.m[6])
+	let c2 = vecmath.Vec3.New(m.m[8], m.m[9], m.m[10])
+	let sx = c0.Len()
+	let sy = c1.Len()
+	let sz = c2.Len()
+	let r0 = if sx > 1e-12 {
+		c0.Scale(1.0 / sx)
+	} else {
+		vecmath.Vec3.UnitX()
+	}
+	let r1 = if sy > 1e-12 {
+		c1.Scale(1.0 / sy)
+	} else {
+		vecmath.Vec3.UnitY()
+	}
+	let r2 = if sz > 1e-12 {
+		c2.Scale(1.0 / sz)
+	} else {
+		vecmath.Vec3.UnitZ()
+	}
+	let rot = QuatFromMat3(vecmath.Mat3.FromCols(r0, r1, r2))
+	Transform3d{ position: pos; rotation: rot; scale: vecmath.Vec3.New(sx, sy, sz) }
+}
+
+fun ConvertPrimitiveToMesh(name: String, prim: gltf.GltfPrimitive, limits: Render3dLimits) -> Mesh3d ! Render3dError {
+	if prim.mode != gltf.MODE_TRIANGLES {
+		return .Err(Render3dError.New(.InvalidGeometry, "gltf: only TRIANGLES primitive mode is supported"))
+	}
+	let pos: List[F32] = List[F32].WithCapacity(prim.positions.Len())
+	var i: I64 = 0
+	for i < prim.positions.Len() {
+		pos.Push(prim.positions[i])
+		i += 1
+	}
+	let norm: List[F32] = List[F32].WithCapacity(prim.normals.Len())
+	i = 0
+	for i < prim.normals.Len() {
+		norm.Push(prim.normals[i])
+		i += 1
+	}
+	let uv: List[F32] = List[F32].WithCapacity(prim.texCoords.Len())
+	i = 0
+	for i < prim.texCoords.Len() {
+		uv.Push(prim.texCoords[i])
+		i += 1
+	}
+	let idx: List[U32] = List[U32].WithCapacity(prim.indices.Len())
+	i = 0
+	for i < prim.indices.Len() {
+		idx.Push(prim.indices[i])
+		i += 1
+	}
+	var mesh = try Mesh3d.Create(name, pos, norm, uv, idx, limits)
+	if mesh.normals.Len() == 0 {
+		mesh.ComputeFlatNormals()
+	}
+	// Read optional skinning attributes via GltfPrimitive.Attribute(...)
+	match prim.Attribute("JOINTS_0") {
+		.Some(ja) => {
+			if ja.componentCount == 4 && ja.values.Len() == mesh.VertexCount() * 4 {
+				let jOut: List[U16] = List[U16].WithCapacity(ja.values.Len())
+				var ji: I64 = 0
+				for ji < ja.values.Len() {
+					let fv = ja.values[ji]
+					let iv = if fv < 0.0f32 {
+						0
+					} else if fv > 65535.0f32 {
+						65535
+					} else {
+						fv as I64
+					}
+					jOut.Push(iv as U16)
+					ji += 1
+				}
+				mesh.joints = jOut
+			}
+		}
+		.None => {}
+	}
+	match prim.Attribute("WEIGHTS_0") {
+		.Some(wa) => {
+			if wa.componentCount == 4 && wa.values.Len() == mesh.VertexCount() * 4 {
+				let wOut: List[F32] = List[F32].WithCapacity(wa.values.Len())
+				var wi: I64 = 0
+				for wi < wa.values.Len() {
+					wOut.Push(wa.values[wi])
+					wi += 1
+				}
+				mesh.weights = wOut
+			}
+		}
+		.None => {}
+	}
+	.Ok(mesh)
+}
+
+/// Imports a `gltf.GltfAsset` scene (default scene when `sceneIndex < 0`) into `Scene3d`.
+/// Embedded PNG/JPEG/WebP textures are decoded via `image.Decode` and explicitly byte-packed
+/// into `RGBA8888` `U32` (`0xRRGGBBAA`).
+pub fun FromGltfScene(asset: gltf.GltfAsset, sceneIndex: I64, limits: Render3dLimits) -> Scene3d ! Render3dError {
+	var scene = try Scene3d.NewWithLimits(limits)
+
+	// 1. Decode embedded textures (mapping glTF texture index -> Scene3d texture index)
+	let texMap: List[I32] = List[I32].WithCapacity(asset.textures.Len())
+	var ti: I64 = 0
+	for ti < asset.textures.Len() {
+		let gtex = asset.textures[ti]
+		var mapped: I32 = -1
+		match gtex.source {
+			.Some(imgIdx) => {
+				if imgIdx < 0 || imgIdx >= asset.images.Len() {
+					return .Err(Render3dError.New(.TextureDecode, "gltf: texture image index out of bounds"))
+				}
+				let gimg = asset.images[imgIdx]
+				if gimg.bytes.Len() > 0 {
+					let decoded = match image.Decode(gimg.bytes) {
+						.Ok(img) => img
+						.Err(msg) => return .Err(Render3dError.New(.TextureDecode, "gltf: image decode failed: " + msg))
+					}
+					let tex3d = try Texture3d.FromImage(decoded, limits)
+					mapped = try scene.AddTexture(tex3d)
+				}
+			}
+			.None => {}
+		}
+		texMap.Push(mapped)
+		ti += 1
+	}
+
+	// 2. Import materials
+	var mi: I64 = 0
+	for mi < asset.materials.Len() {
+		let gmat = asset.materials[mi]
+		let r = if gmat.baseColorFactor.Len() > 0 {
+			gmat.baseColorFactor[0] as F64
+		} else {
+			1.0
+		}
+		let g = if gmat.baseColorFactor.Len() > 1 {
+			gmat.baseColorFactor[1] as F64
+		} else {
+			1.0
+		}
+		let b = if gmat.baseColorFactor.Len() > 2 {
+			gmat.baseColorFactor[2] as F64
+		} else {
+			1.0
+		}
+		let a = if gmat.baseColorFactor.Len() > 3 {
+			gmat.baseColorFactor[3] as F64
+		} else {
+			1.0
+		}
+		let baseTexIdx = match gmat.baseColorTexture {
+			.Some(idx) => if idx >= 0 && idx < texMap.Len() {
+				texMap[idx]
+			} else {
+				-1
+			}
+			.None => -1
+		}
+		let normTexIdx = match gmat.normalTexture {
+			.Some(idx) => if idx >= 0 && idx < texMap.Len() {
+				texMap[idx]
+			} else {
+				-1
+			}
+			.None => -1
+		}
+		let mat = Material3d.PbrLite{
+			baseColor: vecmath.Vec4.New(r, g, b, a)
+			metallic: gmat.metallicFactor
+			roughness: gmat.roughnessFactor
+			baseColorTexture: baseTexIdx
+			normalTexture: normTexIdx
+			doubleSided: gmat.doubleSided
+			transparent: a < 0.999
+		}
+		_ = try scene.AddMaterial(mat)
+		mi += 1
+	}
+
+	// 3. Flatten glTF mesh primitives into Scene3d meshes
+	let meshStart: List[I32] = List[I32].WithCapacity(asset.meshes.Len())
+	let meshCount: List[I32] = List[I32].WithCapacity(asset.meshes.Len())
+	let primMatIdx: List[I32] = []
+	var gmi: I64 = 0
+	for gmi < asset.meshes.Len() {
+		let gm = asset.meshes[gmi]
+		meshStart.Push(scene.meshes.Len() as I32)
+		var pi: I64 = 0
+		for pi < gm.primitives.Len() {
+			let prim = gm.primitives[pi]
+			let mesh3d = try ConvertPrimitiveToMesh(gm.name, prim, limits)
+			_ = try scene.AddMesh(mesh3d)
+			let pMat = match prim.material {
+				.Some(mid) => if mid >= 0 && mid < scene.materials.Len() {
+					mid as I32
+				} else {
+					-1
+				}
+				.None => -1
+			}
+			primMatIdx.Push(pMat)
+			pi += 1
+		}
+		meshCount.Push(gm.primitives.Len() as I32)
+		gmi += 1
+	}
+
+	// 4. Select scene roots
+	let targetSceneIdx = if sceneIndex < 0 {
+		asset.defaultScene
+	} else {
+		sceneIndex
+	}
+	if targetSceneIdx >= asset.scenes.Len() {
+		return .Err(Render3dError.New(.OutOfBounds, "gltf: sceneIndex out of bounds"))
+	}
+	if targetSceneIdx < 0 {
+		scene.UpdateTransforms()
+		return .Ok(scene)
+	}
+	let gscene = asset.scenes[targetSceneIdx]
+
+	// 5. Iterative node import
+	let stackGltf: List[I64] = []
+	let stackParent: List[NodeId] = []
+	var ri: I64 = 0
+	for ri < gscene.roots.Len() {
+		stackGltf.Push(gscene.roots[ri])
+		stackParent.Push(NodeId.Invalid())
+		ri += 1
+	}
+	for stackGltf.Len() > 0 {
+		let top = stackGltf.Len() - 1
+		let gIdx = stackGltf[top]
+		let parentId = stackParent[top]
+		_ = stackGltf.Pop()
+		_ = stackParent.Pop()
+		if gIdx < 0 || gIdx >= asset.nodes.Len() {
+			return .Err(Render3dError.New(.OutOfBounds, "gltf: node index out of bounds"))
+		}
+		let gnode = asset.nodes[gIdx]
+		let nid = try scene.AddNode(gnode.name, parentId)
+		let trs = DecomposeLocalMatrix(Mat4FromGltfF32(gnode.localMatrix))
+		try scene.SetTransform(nid, trs)
+		match gnode.skin {
+			.Some(sIdx) => {
+				var n = scene.nodes[nid.index as I64]
+				n.skinIndex = sIdx as I32
+				scene.nodes.Set(nid.index as I64, n)
+			}
+			.None => {}
+		}
+		match gnode.mesh {
+			.Some(mIdx) => {
+				if mIdx >= 0 && mIdx < asset.meshes.Len() {
+					let start = meshStart[mIdx] as I64
+					let count = meshCount[mIdx] as I64
+					if count == 1 {
+						try scene.AttachMesh(nid, start as I32, primMatIdx[start])
+					} else if count > 1 {
+						var k: I64 = 0
+						for k < count {
+							let pNode = try scene.AddNode(gnode.name, nid)
+							try scene.AttachMesh(pNode, (start + k) as I32, primMatIdx[start + k])
+							k += 1
+						}
+					}
+				}
+			}
+			.None => {}
+		}
+		var ci: I64 = 0
+		for ci < gnode.children.Len() {
+			stackGltf.Push(gnode.children[ci])
+			stackParent.Push(nid)
+			ci += 1
+		}
+	}
+	scene.UpdateTransforms()
+	.Ok(scene)
+}
+
+/// Applies CPU Linear Blend Skinning (LBS) using column-major 4x4 joint matrices
+/// produced by `gltf.SampleSkinMatrices`, writing deformed positions and normals
+/// into caller-owned `dstPositions` and `dstNormals`.
+@NoGC
+pub fun ApplySkinningInto(
+	srcPositions: Slice[F32],
+	srcNormals: Slice[F32],
+	joints: Slice[U16],
+	weights: Slice[F32],
+	jointMatrices: Slice[F32],
+	var dstPositions: List[F32],
+	var dstNormals: List[F32]
+) -> Unit ! Render3dError {
+	if srcPositions.Len() % 3 != 0 {
+		return .Err(Render3dError.New(.SkinningError, "skinning: srcPositions length must be a multiple of 3"))
+	}
+	let vCount = srcPositions.Len() / 3
+	if dstPositions.Len() < vCount * 3 {
+		return .Err(Render3dError.New(.SkinningError, "skinning: dstPositions buffer too small"))
+	}
+	let hasNormals = srcNormals.Len() > 0
+	if hasNormals {
+		if srcNormals.Len() != vCount * 3 {
+			return .Err(Render3dError.New(.SkinningError, "skinning: srcNormals length mismatch"))
+		}
+		if dstNormals.Len() < vCount * 3 {
+			return .Err(Render3dError.New(.SkinningError, "skinning: dstNormals buffer too small"))
+		}
+	}
+	if joints.Len() != vCount * 4 {
+		return .Err(Render3dError.New(.SkinningError, "skinning: joints length must equal vertexCount * 4"))
+	}
+	if weights.Len() != vCount * 4 {
+		return .Err(Render3dError.New(.SkinningError, "skinning: weights length must equal vertexCount * 4"))
+	}
+	if jointMatrices.Len() == 0 || jointMatrices.Len() % 16 != 0 {
+		return .Err(Render3dError.New(.SkinningError, "skinning: jointMatrices length must be a positive multiple of 16"))
+	}
+	let jointCount = jointMatrices.Len() / 16
+
+	// Pre-validate all joint indices and finite weights/positions
+	var vi: I64 = 0
+	for vi < vCount {
+		let vb = vi * 3
+		let jb = vi * 4
+		if !IsFiniteF32G(srcPositions[vb]) || !IsFiniteF32G(srcPositions[vb + 1]) ||
+				!IsFiniteF32G(srcPositions[vb + 2]) {
+			return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source position"))
+		}
+		if hasNormals &&
+				(!IsFiniteF32G(srcNormals[vb]) || !IsFiniteF32G(srcNormals[vb + 1]) || !IsFiniteF32G(srcNormals[vb + 2])) {
+			return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source normal"))
+		}
+		var k: I64 = 0
+		for k < 4 {
+			let jIdx = joints[jb + k] as I64
+			let w = weights[jb + k]
+			if !IsFiniteF32G(w) {
+				return .Err(Render3dError.New(.SkinningError, "skinning: non-finite weight"))
+			}
+			if jIdx >= jointCount {
+				return .Err(Render3dError.New(.SkinningError, "skinning: joint index out of bounds"))
+			}
+			k += 1
+		}
+		vi += 1
+	}
+
+	vi = 0
+	for vi < vCount {
+		let vb = vi * 3
+		let jb = vi * 4
+		let px = srcPositions[vb]
+		let py = srcPositions[vb + 1]
+		let pz = srcPositions[vb + 2]
+		let w0 = weights[jb]
+		let w1 = weights[jb + 1]
+		let w2 = weights[jb + 2]
+		let w3 = weights[jb + 3]
+		let wSum = w0 + w1 + w2 + w3
+		if wSum <= 1e-6f32 && wSum >= -1e-6f32 {
+			dstPositions.Set(vb, px)
+			dstPositions.Set(vb + 1, py)
+			dstPositions.Set(vb + 2, pz)
+			if hasNormals {
+				dstNormals.Set(vb, srcNormals[vb])
+				dstNormals.Set(vb + 1, srcNormals[vb + 1])
+				dstNormals.Set(vb + 2, srcNormals[vb + 2])
+			}
+			vi += 1
+			continue
+		}
+		let invSum = 1.0f32 / wSum
+		let ws: Array[F32, 4] = [w0 * invSum, w1 * invSum, w2 * invSum, w3 * invSum]
+		var ox: F32 = 0.0f32
+		var oy: F32 = 0.0f32
+		var oz: F32 = 0.0f32
+		var nxOut: F32 = 0.0f32
+		var nyOut: F32 = 0.0f32
+		var nzOut: F32 = 0.0f32
+		let snx = if hasNormals { srcNormals[vb] } else { 0.0f32 }
+		let sny = if hasNormals {
+			srcNormals[vb + 1]
+		} else {
+			0.0f32
+		}
+		let snz = if hasNormals {
+			srcNormals[vb + 2]
+		} else {
+			0.0f32
+		}
+
+		var k: I64 = 0
+		for k < 4 {
+			let wk = ws[k]
+			if wk != 0.0f32 {
+				let mb = joints[jb + k] as I64 * 16
+				let tx = jointMatrices[mb] * px + jointMatrices[mb + 4] * py +
+					jointMatrices[mb + 8] * pz + jointMatrices[mb + 12]
+				let ty = jointMatrices[mb + 1] * px + jointMatrices[mb + 5] * py +
+					jointMatrices[mb + 9] * pz + jointMatrices[mb + 13]
+				let tz = jointMatrices[mb + 2] * px + jointMatrices[mb + 6] * py +
+					jointMatrices[mb + 10] * pz + jointMatrices[mb + 14]
+				ox += wk * tx
+				oy += wk * ty
+				oz += wk * tz
+				if hasNormals {
+					let tnx = jointMatrices[mb] * snx + jointMatrices[mb + 4] * sny + jointMatrices[mb + 8] * snz
+					let tny = jointMatrices[mb + 1] * snx + jointMatrices[mb + 5] * sny + jointMatrices[mb + 9] * snz
+					let tnz = jointMatrices[mb + 2] * snx + jointMatrices[mb + 6] * sny + jointMatrices[mb + 10] * snz
+					nxOut += wk * tnx
+					nyOut += wk * tny
+					nzOut += wk * tnz
+				}
+			}
+			k += 1
+		}
+		dstPositions.Set(vb, ox)
+		dstPositions.Set(vb + 1, oy)
+		dstPositions.Set(vb + 2, oz)
+		if hasNormals {
+			let nLenSq = (nxOut * nxOut + nyOut * nyOut + nzOut * nzOut) as F64
+			if nLenSq > 1e-12 {
+				let invN = (1.0 / math.Sqrt(nLenSq)) as F32
+				dstNormals.Set(vb, nxOut * invN)
+				dstNormals.Set(vb + 1, nyOut * invN)
+				dstNormals.Set(vb + 2, nzOut * invN)
+			} else {
+				dstNormals.Set(vb, snx)
+				dstNormals.Set(vb + 1, sny)
+				dstNormals.Set(vb + 2, snz)
+			}
+		}
+		vi += 1
+	}
+	.Ok(.())
+}

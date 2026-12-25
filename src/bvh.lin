@@ -1,0 +1,540 @@
+//! Flat-arena SAH BVH for exact Möller-Trumbore ray picking, sphere overlap,
+//! and lightweight sphere/capsule sliding collision against static triangles.
+
+import core.math
+import vecmath
+
+/// Triangle hit result produced by `Bvh3d.Raycast` / `OverlapSphere`.
+pub struct PickHit3d {
+	pub hit: Bool
+	pub nodeId: NodeId
+	pub meshIndex: I32
+	pub triangleIndex: I32
+	pub distance: F64
+	pub point: vecmath.Vec3
+	pub normal: vecmath.Vec3
+	pub baryU: F64
+	pub baryV: F64
+}
+
+/// Flat-arena Bounding Volume Hierarchy over world-space triangles.
+pub struct Bvh3d {
+	nodes: List[BvhNode3d]
+	tris: List[BvhTri3d]
+	triOrder: List[I32]
+	root: I32
+	triangleCount: I64
+}
+
+fun AppendMeshTriangles(
+	mesh: Mesh3d,
+	nodeId: NodeId,
+	meshIndex: I32,
+	worldMatrix: vecmath.Mat4,
+	var tris: List[BvhTri3d]
+) -> Unit ! Render3dError {
+	let vCount = mesh.VertexCount()
+	if mesh.indices.Len() % 3 != 0 {
+		return .Err(Render3dError.New(.InvalidGeometry, "bvh: mesh index count not divisible by 3"))
+	}
+	let triCount = mesh.TriangleCount()
+	var ti: I64 = 0
+	for ti < triCount {
+		let i0 = mesh.indices[ti * 3] as I64
+		let i1 = mesh.indices[ti * 3 + 1] as I64
+		let i2 = mesh.indices[ti * 3 + 2] as I64
+		if i0 >= vCount || i1 >= vCount || i2 >= vCount {
+			return .Err(Render3dError.New(.InvalidGeometry, "bvh: triangle index out of bounds"))
+		}
+		let v0 = worldMatrix.TransformPoint3(vecmath.Vec3.New(
+			mesh.positions[i0 * 3] as F64,
+			mesh.positions[i0 * 3 + 1] as F64,
+			mesh.positions[i0 * 3 + 2] as F64
+		))
+		let v1 = worldMatrix.TransformPoint3(vecmath.Vec3.New(
+			mesh.positions[i1 * 3] as F64,
+			mesh.positions[i1 * 3 + 1] as F64,
+			mesh.positions[i1 * 3 + 2] as F64
+		))
+		let v2 = worldMatrix.TransformPoint3(vecmath.Vec3.New(
+			mesh.positions[i2 * 3] as F64,
+			mesh.positions[i2 * 3 + 1] as F64,
+			mesh.positions[i2 * 3 + 2] as F64
+		))
+		let e1 = v1.Sub(v0)
+		let e2 = v2.Sub(v0)
+		let cross = e1.Cross(e2)
+		if cross.LenSq() <= 1e-24 {
+			ti += 1
+			continue
+		}
+		let n = cross.Normalize()
+		let minV = v0.Min(v1).Min(v2)
+		let maxV = v0.Max(v1).Max(v2)
+		let centroid = v0.Add(v1).Add(v2).Scale(1.0 / 3.0)
+		tris.Push(BvhTri3d{
+			v0: v0
+			e1: e1
+			e2: e2
+			normal: n
+			centroid: centroid
+			bounds: vecmath.Aabb3.New(minV, maxV)
+			nodeId: nodeId
+			meshIndex: meshIndex
+			triangleIndex: ti as I32
+		})
+		ti += 1
+	}
+	.Ok(.())
+}
+
+fun ComputeRangeBounds(tris: List[BvhTri3d], triOrder: List[I32], start: I64, count: I64) -> vecmath.Aabb3 {
+	let first = tris[triOrder[start] as I64].bounds
+	var minV = first.min
+	var maxV = first.max
+	var i: I64 = 1
+	for i < count {
+		let b = tris[triOrder[start + i] as I64].bounds
+		minV = minV.Min(b.min)
+		maxV = maxV.Max(b.max)
+		i += 1
+	}
+	vecmath.Aabb3.New(minV, maxV)
+}
+
+fun AxisCoord(v: vecmath.Vec3, axis: I64) -> F64 {
+	if axis == 0 {
+		v.x
+	} else if axis == 1 {
+		v.y
+	} else {
+		v.z
+	}
+}
+
+fun BuildBvhIterative(tris: List[BvhTri3d]) -> Bvh3d {
+	let triCount = tris.Len()
+	let triOrder: List[I32] = List[I32].WithCapacity(triCount)
+	var i: I64 = 0
+	for i < triCount {
+		triOrder.Push(i as I32)
+		i += 1
+	}
+	if triCount == 0 {
+		return Bvh3d{
+			nodes: []
+			tris: tris
+			triOrder: triOrder
+			root: -1
+			triangleCount: 0
+		}
+	}
+	let nodes: List[BvhNode3d] = List[BvhNode3d].WithCapacity(triCount * 2)
+	nodes.Push(BvhNode3d{
+		bounds: ComputeRangeBounds(tris, triOrder, 0, triCount)
+		leftOrFirst: 0
+		right: -1
+		count: triCount as I32
+	})
+	let workNode: List[I32] = [0i32]
+	let workStart: List[I64] = [0]
+	let workCount: List[I64] = [triCount]
+
+	for workNode.Len() > 0 {
+		let top = workNode.Len() - 1
+		let nIdx = workNode[top] as I64
+		let start = workStart[top]
+		let count = workCount[top]
+		_ = workNode.Pop()
+		_ = workStart.Pop()
+		_ = workCount.Pop()
+
+		if count <= 4 {
+			continue
+		}
+		let nodeBounds = nodes[nIdx].bounds
+		let parentArea = AabbSurfaceArea(nodeBounds)
+		// Compute centroid bounds for binned SAH
+		let firstC = tris[triOrder[start] as I64].centroid
+		var cMin = firstC
+		var cMax = firstC
+		i = 1
+		for i < count {
+			let c = tris[triOrder[start + i] as I64].centroid
+			cMin = cMin.Min(c)
+			cMax = cMax.Max(c)
+			i += 1
+		}
+
+		var bestAxis: I64 = -1
+		var bestSplitPos: F64 = 0.0
+		var bestCost: F64 = count as F64 * parentArea
+		var axis: I64 = 0
+		for axis < 3 {
+			let lo = AxisCoord(cMin, axis)
+			let hi = AxisCoord(cMax, axis)
+			let span = hi - lo
+			if span <= 1e-12 {
+				axis += 1
+				continue
+			}
+			let numBins: I64 = 8
+			var binCount: Array[I64, 8] = Array.Zero()
+			var binHas: Array[Bool, 8] = [false, false, false, false, false, false, false, false]
+			var binMin: Array[vecmath.Vec3, 8] = Array.Zero()
+			var binMax: Array[vecmath.Vec3, 8] = Array.Zero()
+			i = 0
+			for i < count {
+				let tr = tris[triOrder[start + i] as I64]
+				let frac = (AxisCoord(tr.centroid, axis) - lo) / span
+				var bi = (frac * numBins as F64) as I64
+				if bi < 0 {
+					bi = 0
+				}
+				if bi >= numBins {
+					bi = numBins - 1
+				}
+				binCount[bi] = binCount[bi] + 1
+				if !binHas[bi] {
+					binHas[bi] = true
+					binMin[bi] = tr.bounds.min
+					binMax[bi] = tr.bounds.max
+				} else {
+					binMin[bi] = binMin[bi].Min(tr.bounds.min)
+					binMax[bi] = binMax[bi].Max(tr.bounds.max)
+				}
+				i += 1
+			}
+			var s: I64 = 1
+			for s < numBins {
+				var lCnt: I64 = 0
+				var rCnt: I64 = 0
+				var lHas = false
+				var rHas = false
+				var lMin = vecmath.Vec3.Zero()
+				var lMax = vecmath.Vec3.Zero()
+				var rMin = vecmath.Vec3.Zero()
+				var rMax = vecmath.Vec3.Zero()
+				var bi: I64 = 0
+				for bi < s {
+					if binHas[bi] {
+						lCnt += binCount[bi]
+						if !lHas {
+							lHas = true
+							lMin = binMin[bi]
+							lMax = binMax[bi]
+						} else {
+							lMin = lMin.Min(binMin[bi])
+							lMax = lMax.Max(binMax[bi])
+						}
+					}
+					bi += 1
+				}
+				bi = s
+				for bi < numBins {
+					if binHas[bi] {
+						rCnt += binCount[bi]
+						if !rHas {
+							rHas = true
+							rMin = binMin[bi]
+							rMax = binMax[bi]
+						} else {
+							rMin = rMin.Min(binMin[bi])
+							rMax = rMax.Max(binMax[bi])
+						}
+					}
+					bi += 1
+				}
+				if lCnt > 0 && rCnt > 0 {
+					let cost = lCnt as F64 * AabbSurfaceArea(vecmath.Aabb3.New(lMin, lMax)) + rCnt as F64 * AabbSurfaceArea(vecmath.Aabb3.New(rMin, rMax))
+					if cost < bestCost {
+						bestCost = cost
+						bestAxis = axis
+						bestSplitPos = lo + span * (s as F64 / numBins as F64)
+					}
+				}
+				s += 1
+			}
+			axis += 1
+		}
+
+		if bestAxis < 0 {
+			continue
+		}
+		// Partition triOrder[start..start+count] around bestSplitPos
+		var left = start
+		var right = start + count - 1
+		for left <= right {
+			let c = AxisCoord(tris[triOrder[left] as I64].centroid, bestAxis)
+			if c < bestSplitPos {
+				left += 1
+			} else {
+				let tmp = triOrder[left]
+				triOrder.Set(left, triOrder[right])
+				triOrder.Set(right, tmp)
+				right -= 1
+			}
+		}
+		let leftCount = left - start
+		if leftCount <= 0 || leftCount >= count {
+			continue
+		}
+		let leftIdx = nodes.Len() as I32
+		nodes.Push(BvhNode3d{
+			bounds: ComputeRangeBounds(tris, triOrder, start, leftCount)
+			leftOrFirst: start as I32
+			right: -1
+			count: leftCount as I32
+		})
+		let rightIdx = nodes.Len() as I32
+		nodes.Push(BvhNode3d{
+			bounds: ComputeRangeBounds(tris, triOrder, start + leftCount, count - leftCount)
+			leftOrFirst: (start + leftCount) as I32
+			right: -1
+			count: (count - leftCount) as I32
+		})
+		nodes.Set(nIdx, BvhNode3d{
+			bounds: nodeBounds
+			leftOrFirst: leftIdx
+			right: rightIdx
+			count: 0i32
+		})
+		workNode.Push(rightIdx)
+		workStart.Push(start + leftCount)
+		workCount.Push(count - leftCount)
+		workNode.Push(leftIdx)
+		workStart.Push(start)
+		workCount.Push(leftCount)
+	}
+
+	Bvh3d{
+		nodes: nodes
+		tris: tris
+		triOrder: triOrder
+		root: 0i32
+		triangleCount: triCount
+	}
+}
+
+def Bvh3d {
+	pub fun BuildFromMesh(
+		mesh: Mesh3d,
+		nodeId: NodeId,
+		meshIndex: I32,
+		worldMatrix: vecmath.Mat4
+	) -> Bvh3d ! Render3dError {
+		var tris: List[BvhTri3d] = List[BvhTri3d].WithCapacity(mesh.TriangleCount())
+		try AppendMeshTriangles(mesh, nodeId, meshIndex, worldMatrix, var tris)
+		.Ok(BuildBvhIterative(tris))
+	}
+
+	pub fun BuildFromScene(scene: Scene3d) -> Bvh3d ! Render3dError {
+		var tris: List[BvhTri3d] = []
+		var ni: I64 = 0
+		for ni < scene.nodes.Len() {
+			let n = scene.nodes[ni]
+			if !n.alive || !n.visible || n.meshIndex < 0 {
+				ni += 1
+				continue
+			}
+			let mIdx = n.meshIndex as I64
+			if mIdx < scene.meshes.Len() {
+				let nid = NodeId{ index: ni as I32; generation: n.generation }
+				try AppendMeshTriangles(scene.meshes[mIdx], nid, n.meshIndex, n.worldMatrix, var tris)
+			}
+			ni += 1
+		}
+		.Ok(BuildBvhIterative(tris))
+	}
+
+	pub fun Raycast(self, ray: vecmath.Ray3, maxDistance: F64) -> PickHit3d {
+		if self.root < 0 || maxDistance <= 0.0 {
+			return EmptyPickHit()
+		}
+		let d = ray.dir.Normalize()
+		if d.LenSq() <= 1e-12 {
+			return EmptyPickHit()
+		}
+		let dirZero: Array[Bool, 3] = [
+			math.Abs(d.x) <= 1e-12, math.Abs(d.y) <= 1e-12, math.Abs(d.z) <= 1e-12
+		]
+		let invDir = vecmath.Vec3.New(
+			if dirZero[0] { 0.0 } else { 1.0 / d.x },
+			if dirZero[1] { 0.0 } else { 1.0 / d.y },
+			if dirZero[2] { 0.0 } else { 1.0 / d.z }
+		)
+		var bestDist = maxDistance
+		var bestHit = EmptyPickHit()
+		let stack: List[I32] = List[I32].WithCapacity(64)
+		stack.Push(self.root)
+		for stack.Len() > 0 {
+			match stack.Pop() {
+				.Some(nIdx) => {
+					let node = self.nodes[nIdx as I64]
+					let tBox = RayAabbNearDist(ray.origin, invDir, dirZero, node.bounds, bestDist)
+					if tBox < 0.0 || tBox > bestDist {
+						continue
+					}
+					if node.count > 0 {
+						let first = node.leftOrFirst as I64
+						var k: I64 = 0
+						for k < node.count as I64 {
+							let tri = self.tris[self.triOrder[first + k] as I64]
+							match IntersectTriMollerTrumbore(ray.origin, d, tri, bestDist) {
+								.Some(h) => {
+									if h.distance < bestDist {
+										bestDist = h.distance
+										bestHit = h
+									}
+								}
+								.None => {}
+							}
+							k += 1
+						}
+					} else {
+						if node.leftOrFirst >= 0 {
+							stack.Push(node.leftOrFirst)
+						}
+						if node.right >= 0 {
+							stack.Push(node.right)
+						}
+					}
+				}
+				.None => {}
+			}
+		}
+		bestHit
+	}
+
+	pub fun OverlapSphere(self, sphere: vecmath.BoundingSphere) -> ?PickHit3d {
+		if self.root < 0 || sphere.radius < 0.0 {
+			return .None
+		}
+		let rSq = sphere.radius * sphere.radius
+		var bestDistSq = rSq + 1.0
+		var bestHit = EmptyPickHit()
+		let stack: List[I32] = List[I32].WithCapacity(64)
+		stack.Push(self.root)
+		for stack.Len() > 0 {
+			match stack.Pop() {
+				.Some(nIdx) => {
+					let node = self.nodes[nIdx as I64]
+					if !sphere.IntersectsAabb(node.bounds) {
+						continue
+					}
+					if node.count > 0 {
+						let first = node.leftOrFirst as I64
+						var k: I64 = 0
+						for k < node.count as I64 {
+							let tri = self.tris[self.triOrder[first + k] as I64]
+							let v1 = tri.v0.Add(tri.e1)
+							let v2 = tri.v0.Add(tri.e2)
+							let closest = ClosestPointOnTriangle(sphere.center, tri.v0, v1, v2)
+							let dSq = sphere.center.Sub(closest).LenSq()
+							if dSq <= rSq && dSq < bestDistSq {
+								bestDistSq = dSq
+								bestHit = PickHit3d{
+									hit: true
+									nodeId: tri.nodeId
+									meshIndex: tri.meshIndex
+									triangleIndex: tri.triangleIndex
+									distance: math.Sqrt(dSq)
+									point: closest
+									normal: tri.normal
+									baryU: 0.0
+									baryV: 0.0
+								}
+							}
+							k += 1
+						}
+					} else {
+						if node.leftOrFirst >= 0 {
+							stack.Push(node.leftOrFirst)
+						}
+						if node.right >= 0 {
+							stack.Push(node.right)
+						}
+					}
+				}
+				.None => {}
+			}
+		}
+		if bestHit.hit { .Some(bestHit) } else { .None }
+	}
+
+	/// Resolves lightweight sphere sliding against static BVH triangles.
+	pub fun SlideSphere(
+		self,
+		center: vecmath.Vec3,
+		radius: F64,
+		displacement: vecmath.Vec3,
+		maxIters: I64
+	) -> vecmath.Vec3 {
+		var pos = center.Add(displacement)
+		let iters = math.ClampI64(maxIters, 1, 16)
+		var it: I64 = 0
+		for it < iters {
+			match self.OverlapSphere(vecmath.BoundingSphere.New(pos, radius)) {
+				.Some(hit) => {
+					let diff = pos.Sub(hit.point)
+					let dist = diff.Len()
+					let pushDir = if dist > 1e-9 {
+						diff.Scale(1.0 / dist)
+					} else {
+						hit.normal
+					}
+					let pen = radius - dist
+					if pen > 1e-6 {
+						pos = pos.Add(pushDir.Scale(pen))
+					} else {
+						break
+					}
+				}
+				.None => break
+			}
+			it += 1
+		}
+		pos
+	}
+
+	/// Resolves lightweight capsule sliding against static BVH triangles (returns corrected capsule center offset).
+	pub fun SlideCapsule(self, cap: vecmath.Capsule3, displacement: vecmath.Vec3, maxIters: I64) -> vecmath.Vec3 {
+		let center = cap.a.Add(cap.b).Scale(0.5)
+		var offset = displacement
+		let halfAxis = cap.b.Sub(cap.a).Scale(0.5)
+		let iters = math.ClampI64(maxIters, 1, 16)
+		var it: I64 = 0
+		for it < iters {
+			let curA = center.Add(offset).Sub(halfAxis)
+			let curB = center.Add(offset).Add(halfAxis)
+			var pushed = false
+			let samplePts: Array[vecmath.Vec3, 3] = [curA, center.Add(offset), curB]
+			var si: I64 = 0
+			for si < 3 {
+				match self.OverlapSphere(vecmath.BoundingSphere.New(samplePts[si], cap.radius)) {
+					.Some(hit) => {
+						let diff = samplePts[si].Sub(hit.point)
+						let dist = diff.Len()
+						let pushDir = if dist > 1e-9 {
+							diff.Scale(1.0 / dist)
+						} else {
+							hit.normal
+						}
+						let pen = cap.radius - dist
+						if pen > 1e-6 {
+							offset = offset.Add(pushDir.Scale(pen))
+							pushed = true
+						}
+					}
+					.None => {}
+				}
+				si += 1
+			}
+			if !pushed {
+				break
+			}
+			it += 1
+		}
+		center.Add(offset)
+	}
+}

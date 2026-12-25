@@ -1,0 +1,206 @@
+//! Render queue, draw call sorting, and std140 / WGSL 16-byte aligned uniform packing.
+
+import core.math
+import vecmath
+
+/// A single frustum-culled mesh draw submission.
+pub struct DrawCall3d {
+	pub nodeId: NodeId
+	pub meshIndex: I32
+	pub materialIndex: I32
+	pub modelMatrix: vecmath.Mat4
+	pub normalMatrix: vecmath.Mat3
+	pub distanceSq: F32
+	pub sortKey: U64
+	pub transparent: Bool
+	pub doubleSided: Bool
+	pub castShadow: Bool
+	pub receiveShadow: Bool
+}
+
+/// Sorted opaque (front-to-back / state grouped) and transparent (back-to-front) draw lists.
+pub struct RenderList {
+	pub opaque: List[DrawCall3d]
+	pub transparent: List[DrawCall3d]
+	pub viewProjZO: vecmath.Mat4
+	pub viewProjGL: vecmath.Mat4
+	pub cameraPos: vecmath.Vec3
+	pub culledCount: I64
+}
+
+fun MakeSortKey(matKind: U8, matIndex: I32, distSq: F32) -> U64 {
+	let clampedDist = math.Clamp(distSq as F64, 0.0, 65535.0)
+	let qDepth = (clampedDist * 65535.0 / 65535.0) as U64
+	let mi = if matIndex >= 0 {
+		(matIndex as U64) & 0xffffffffu64
+	} else {
+		0u64
+	}
+	((matKind as U64) << 48u64) | (mi << 16u64) | (qDepth & 0xffffu64)
+}
+
+fun EnsureListLenF32(var dst: List[F32], targetLen: I64) {
+	for dst.Len() < targetLen {
+		dst.Push(0.0f32)
+	}
+}
+
+fun SortOpaqueCalls(var calls: List[DrawCall3d]) {
+	let n = calls.Len()
+	var i: I64 = 1
+	for i < n {
+		let key = calls[i]
+		var j = i - 1
+		for j >= 0 && calls[j].sortKey > key.sortKey {
+			calls.Set(j + 1, calls[j])
+			j -= 1
+		}
+		calls.Set(j + 1, key)
+		i += 1
+	}
+}
+
+fun SortTransparentCalls(var calls: List[DrawCall3d]) {
+	let n = calls.Len()
+	var i: I64 = 1
+	for i < n {
+		let key = calls[i]
+		var j = i - 1
+		for j >= 0 && calls[j].distanceSq < key.distanceSq {
+			calls.Set(j + 1, calls[j])
+			j -= 1
+		}
+		calls.Set(j + 1, key)
+		i += 1
+	}
+}
+
+def RenderList {
+	pub fun New() -> RenderList {
+		RenderList{
+			opaque: []
+			transparent: []
+			viewProjZO: vecmath.Mat4.Identity()
+			viewProjGL: vecmath.Mat4.Identity()
+			cameraPos: vecmath.Vec3.Zero()
+			culledCount: 0
+		}
+	}
+
+	pub fun Clear(var self) {
+		self.opaque.Clear()
+		self.transparent.Clear()
+		self.culledCount = 0
+	}
+
+	pub fun TotalDrawCalls(self) -> I64 {
+		self.opaque.Len() + self.transparent.Len()
+	}
+
+	/// Packs `FrameUniforms` (std140 / WGSL 16-byte aligned, 256-byte fixed header = 64 `F32`)
+	/// plus up to `scene.limits.maxLights` lights (16 `F32` per light) into `dst`.
+	pub fun PackFrameUniformsInto(
+		self,
+		scene: Scene3d,
+		useZeroToOneDepth: Bool,
+		var dst: List[F32]
+	) -> Unit ! Render3dError {
+		let lightCount = scene.lights.Len()
+		if lightCount > scene.limits.maxLights {
+			return .Err(Render3dError.New(.LimitExceeded, "uniforms: light count exceeds maxLights"))
+		}
+		// 64 F32 fixed header (256 bytes) + 16 F32 per light (64 bytes each)
+		let totalF32 = 64 + lightCount * 16
+		dst.Clear()
+		EnsureListLenF32(var dst, totalF32)
+
+		let vp = if useZeroToOneDepth {
+			self.viewProjZO
+		} else {
+			self.viewProjGL
+		}
+		_ = vecmath.PackMat4F32Into(vp, var dst, 0)
+		// Inverse VP if invertible, else identity
+		let invVp = match vp.Inverse() {
+			.Some(inv) => inv
+			.None => vecmath.Mat4.Identity()
+		}
+		_ = vecmath.PackMat4F32Into(invVp, var dst, 16)
+		_ = vecmath.PackVec3F32Into(self.cameraPos, var dst, 32)
+		dst.Set(35, lightCount as F32)
+		_ = vecmath.PackVec3F32Into(scene.ambientColor, var dst, 36)
+		dst.Set(39, 1.0f32)
+		_ = vecmath.PackVec3F32Into(scene.fog.color, var dst, 40)
+		match scene.fog.mode {
+			.None => {
+				dst.Set(43, 0.0f32)
+				dst.Set(44, 0.0f32)
+				dst.Set(45, 0.0f32)
+				dst.Set(46, 0.0f32)
+			}
+			.Linear{ start: st; end: en } => {
+				dst.Set(43, 1.0f32)
+				dst.Set(44, st)
+				dst.Set(45, en)
+				dst.Set(46, 0.0f32)
+			}
+			.Exponential{ density: den } => {
+				dst.Set(43, 2.0f32)
+				dst.Set(44, 0.0f32)
+				dst.Set(45, 0.0f32)
+				dst.Set(46, den)
+			}
+		}
+		dst.Set(47, if useZeroToOneDepth { 1.0f32 } else { 0.0f32 })
+
+		var li: I64 = 0
+		for li < lightCount {
+			let base = 64 + li * 16
+			match scene.lights[li] {
+				.Directional{ direction: d; color: c; intensity: inten; castShadow: cs } => {
+					_ = vecmath.PackVec3F32Into(d, var dst, base)
+					dst.Set(base + 3, 0.0f32)
+					_ = vecmath.PackVec3F32Into(c, var dst, base + 4)
+					dst.Set(base + 7, inten)
+					dst.Set(base + 8, if cs { 1.0f32 } else { 0.0f32 })
+				}
+				.Point{ position: p; color: c; intensity: inten; range: r } => {
+					_ = vecmath.PackVec3F32Into(p, var dst, base)
+					dst.Set(base + 3, 1.0f32)
+					_ = vecmath.PackVec3F32Into(c, var dst, base + 4)
+					dst.Set(base + 7, inten)
+					dst.Set(base + 8, r)
+				}
+				.Hemisphere{ skyColor: sky; groundColor: gnd; intensity: inten } => {
+					_ = vecmath.PackVec3F32Into(sky, var dst, base)
+					dst.Set(base + 3, 2.0f32)
+					_ = vecmath.PackVec3F32Into(gnd, var dst, base + 4)
+					dst.Set(base + 7, inten)
+				}
+			}
+			li += 1
+		}
+		.Ok(.())
+	}
+
+	/// Packs a single `DrawCall3d` object uniform block (128 bytes = 32 `F32`:
+	/// column-major `model` followed by 4x4 padded `normalMatrix`) into `dst[offset..]`.
+	@NoGC
+	pub fun PackObjectUniformInto(call: DrawCall3d, var dst: List[F32], offset: I64) -> Bool {
+		if offset < 0 || offset > dst.Len() || dst.Len() - offset < 32 {
+			return false
+		}
+		var i: I64 = 0
+		for i < 16 {
+			dst.Set(offset + i, call.modelMatrix.m[i] as F32)
+			i += 1
+		}
+		let nm4 = vecmath.Mat4.FromMat3(call.normalMatrix)
+		i = 0
+		for i < 16 {
+			dst.Set(offset + 16 + i, nm4.m[i] as F32)
+			i += 1
+		}
+		true
+	}
+}

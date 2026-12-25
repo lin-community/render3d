@@ -1,0 +1,185 @@
+//! x86_64 3-tier SIMD dispatch kernels (`F32x8` AVX2 / `F32x4` SSE4.2 / scalar)
+//! isolated via `@file:When(BuildTarget.ARCH == .X86_64)` (see `ISSUE-108`).
+@file:NoGC
+@file:When(BuildTarget.ARCH == .X86_64)
+
+import core.cpu
+import core.simd
+import vecmath
+
+@NoGC
+fun ClearF32BufferScalar(var dst: List[F32], count: I64, val: F32) {
+	let n = if count < dst.Len() { count } else { dst.Len() }
+	var i: I64 = 0
+	for i < n {
+		dst.Set(i, val)
+		i += 1
+	}
+}
+
+@NoGC
+fun ClearF32BufferSimd(var dst: List[F32], count: I64, val: F32) {
+	let n = if count < dst.Len() { count } else { dst.Len() }
+	if n <= 0 {
+		return
+	}
+	var i: I64 = 0
+	if cpu.Has(.Avx2) {
+		let v8 = simd.F32x8.Splat(val)
+		for i + 8 <= n {
+			v8.StoreList(dst, i)
+			i += 8
+		}
+	} else if cpu.Has(.Sse42) {
+		let v4 = simd.F32x4.Splat(val)
+		for i + 4 <= n {
+			v4.StoreList(dst, i)
+			i += 4
+		}
+	}
+	for i < n {
+		dst.Set(i, val)
+		i += 1
+	}
+}
+
+@NoGC
+fun TransformVerticesSoaScalar(
+	mat: vecmath.Mat4,
+	srcX: Slice[F32],
+	srcY: Slice[F32],
+	srcZ: Slice[F32],
+	count: I64,
+	var dstX: List[F32],
+	var dstY: List[F32],
+	var dstZ: List[F32],
+	var dstW: List[F32]
+) {
+	let m00 = mat.m[0] as F32
+	let m10 = mat.m[1] as F32
+	let m20 = mat.m[2] as F32
+	let m30 = mat.m[3] as F32
+	let m01 = mat.m[4] as F32
+	let m11 = mat.m[5] as F32
+	let m21 = mat.m[6] as F32
+	let m31 = mat.m[7] as F32
+	let m02 = mat.m[8] as F32
+	let m12 = mat.m[9] as F32
+	let m22 = mat.m[10] as F32
+	let m32 = mat.m[11] as F32
+	let m03 = mat.m[12] as F32
+	let m13 = mat.m[13] as F32
+	let m23 = mat.m[14] as F32
+	let m33 = mat.m[15] as F32
+
+	var i: I64 = 0
+	for i < count {
+		let x = srcX[i]
+		let y = srcY[i]
+		let z = srcZ[i]
+		dstX.Set(i, m00 * x + m01 * y + m02 * z + m03)
+		dstY.Set(i, m10 * x + m11 * y + m12 * z + m13)
+		dstZ.Set(i, m20 * x + m21 * y + m22 * z + m23)
+		dstW.Set(i, m30 * x + m31 * y + m32 * z + m33)
+		i += 1
+	}
+}
+
+@NoGC
+fun TransformVerticesSoaSimd(
+	mat: vecmath.Mat4,
+	srcX: Slice[F32],
+	srcY: Slice[F32],
+	srcZ: Slice[F32],
+	count: I64,
+	var dstX: List[F32],
+	var dstY: List[F32],
+	var dstZ: List[F32],
+	var dstW: List[F32]
+) {
+	if count <= 0 {
+		return
+	}
+	var i: I64 = 0
+	if cpu.Has(.Avx2) && count >= 8 {
+		let m00 = simd.F32x8.Splat(mat.m[0] as F32)
+		let m10 = simd.F32x8.Splat(mat.m[1] as F32)
+		let m20 = simd.F32x8.Splat(mat.m[2] as F32)
+		let m30 = simd.F32x8.Splat(mat.m[3] as F32)
+		let m01 = simd.F32x8.Splat(mat.m[4] as F32)
+		let m11 = simd.F32x8.Splat(mat.m[5] as F32)
+		let m21 = simd.F32x8.Splat(mat.m[6] as F32)
+		let m31 = simd.F32x8.Splat(mat.m[7] as F32)
+		let m02 = simd.F32x8.Splat(mat.m[8] as F32)
+		let m12 = simd.F32x8.Splat(mat.m[9] as F32)
+		let m22 = simd.F32x8.Splat(mat.m[10] as F32)
+		let m32 = simd.F32x8.Splat(mat.m[11] as F32)
+		let m03 = simd.F32x8.Splat(mat.m[12] as F32)
+		let m13 = simd.F32x8.Splat(mat.m[13] as F32)
+		let m23 = simd.F32x8.Splat(mat.m[14] as F32)
+		let m33 = simd.F32x8.Splat(mat.m[15] as F32)
+		for i + 8 <= count {
+			let vx = simd.F32x8.LoadSlice(srcX, i)
+			let vy = simd.F32x8.LoadSlice(srcY, i)
+			let vz = simd.F32x8.LoadSlice(srcZ, i)
+			m00.Fma(vx, m01.Fma(vy, m02.Fma(vz, m03))).StoreList(dstX, i)
+			m10.Fma(vx, m11.Fma(vy, m12.Fma(vz, m13))).StoreList(dstY, i)
+			m20.Fma(vx, m21.Fma(vy, m22.Fma(vz, m23))).StoreList(dstZ, i)
+			m30.Fma(vx, m31.Fma(vy, m32.Fma(vz, m33))).StoreList(dstW, i)
+			i += 8
+		}
+	} else if cpu.Has(.Sse42) && count >= 4 {
+		let m00 = simd.F32x4.Splat(mat.m[0] as F32)
+		let m10 = simd.F32x4.Splat(mat.m[1] as F32)
+		let m20 = simd.F32x4.Splat(mat.m[2] as F32)
+		let m30 = simd.F32x4.Splat(mat.m[3] as F32)
+		let m01 = simd.F32x4.Splat(mat.m[4] as F32)
+		let m11 = simd.F32x4.Splat(mat.m[5] as F32)
+		let m21 = simd.F32x4.Splat(mat.m[6] as F32)
+		let m31 = simd.F32x4.Splat(mat.m[7] as F32)
+		let m02 = simd.F32x4.Splat(mat.m[8] as F32)
+		let m12 = simd.F32x4.Splat(mat.m[9] as F32)
+		let m22 = simd.F32x4.Splat(mat.m[10] as F32)
+		let m32 = simd.F32x4.Splat(mat.m[11] as F32)
+		let m03 = simd.F32x4.Splat(mat.m[12] as F32)
+		let m13 = simd.F32x4.Splat(mat.m[13] as F32)
+		let m23 = simd.F32x4.Splat(mat.m[14] as F32)
+		let m33 = simd.F32x4.Splat(mat.m[15] as F32)
+		for i + 4 <= count {
+			let vx = simd.F32x4.LoadSlice(srcX, i)
+			let vy = simd.F32x4.LoadSlice(srcY, i)
+			let vz = simd.F32x4.LoadSlice(srcZ, i)
+			m00.Fma(vx, m01.Fma(vy, m02.Fma(vz, m03))).StoreList(dstX, i)
+			m10.Fma(vx, m11.Fma(vy, m12.Fma(vz, m13))).StoreList(dstY, i)
+			m20.Fma(vx, m21.Fma(vy, m22.Fma(vz, m23))).StoreList(dstZ, i)
+			m30.Fma(vx, m31.Fma(vy, m32.Fma(vz, m33))).StoreList(dstW, i)
+			i += 4
+		}
+	}
+	let s00 = mat.m[0] as F32
+	let s10 = mat.m[1] as F32
+	let s20 = mat.m[2] as F32
+	let s30 = mat.m[3] as F32
+	let s01 = mat.m[4] as F32
+	let s11 = mat.m[5] as F32
+	let s21 = mat.m[6] as F32
+	let s31 = mat.m[7] as F32
+	let s02 = mat.m[8] as F32
+	let s12 = mat.m[9] as F32
+	let s22 = mat.m[10] as F32
+	let s32 = mat.m[11] as F32
+	let s03 = mat.m[12] as F32
+	let s13 = mat.m[13] as F32
+	let s23 = mat.m[14] as F32
+	let s33 = mat.m[15] as F32
+	for i < count {
+		let x = srcX[i]
+		let y = srcY[i]
+		let z = srcZ[i]
+		dstX.Set(i, s00 * x + s01 * y + s02 * z + s03)
+		dstY.Set(i, s10 * x + s11 * y + s12 * z + s13)
+		dstZ.Set(i, s20 * x + s21 * y + s22 * z + s23)
+		dstW.Set(i, s30 * x + s31 * y + s32 * z + s33)
+		i += 1
+	}
+}

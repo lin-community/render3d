@@ -1,0 +1,547 @@
+//! Core value types for `render3d`: scene handles, transforms, meshes, textures,
+//! materials, lights, fog, and cameras.
+
+import core.math
+import image
+import vecmath
+
+/// Flat Arena node handle (`index < 0` denotes an invalid / null handle).
+pub struct NodeId {
+	pub index: I32
+	pub generation: U32 = 0u32
+}
+
+def NodeId {
+	pub fun Invalid() -> NodeId {
+		NodeId{ index: -1; generation: 0u32 }
+	}
+
+	pub fun IsValid(self) -> Bool {
+		self.index >= 0
+	}
+
+	pub fun Equals(self, other: NodeId) -> Bool {
+		self.index == other.index && self.generation == other.generation
+	}
+}
+
+/// Local TRS (translation, rotation quaternion, non-uniform scale) transform.
+pub struct Transform3d {
+	pub position: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub rotation: vecmath.Quat = vecmath.Quat.Identity()
+	pub scale: vecmath.Vec3 = vecmath.Vec3.One()
+}
+
+def Transform3d {
+	pub fun Identity() -> Transform3d {
+		Transform3d{}
+	}
+
+	pub fun FromPosition(pos: vecmath.Vec3) -> Transform3d {
+		Transform3d{
+			position: pos
+			rotation: vecmath.Quat.Identity()
+			scale: vecmath.Vec3.One()
+		}
+	}
+
+	pub fun ToMat4(self) -> vecmath.Mat4 {
+		vecmath.Mat4.FromTRS(self.position, self.rotation, self.scale)
+	}
+}
+
+/// Tightly packed indexed triangle mesh (position/normal in `F32x3`, uv in `F32x2`).
+pub struct Mesh3d {
+	pub name: String = ""
+	pub positions: List[F32]
+	pub normals: List[F32]
+	pub uvs: List[F32]
+	pub indices: List[U32]
+	pub joints: List[U16] = []
+	pub weights: List[F32] = []
+	pub bounds: vecmath.Aabb3
+	pub sphere: vecmath.BoundingSphere
+}
+
+fun EmptyBounds() -> vecmath.Aabb3 {
+	vecmath.Aabb3.New(vecmath.Vec3.Zero(), vecmath.Vec3.Zero())
+}
+
+fun EmptySphere() -> vecmath.BoundingSphere {
+	vecmath.BoundingSphere.New(vecmath.Vec3.Zero(), 0.0)
+}
+
+fun IsFiniteF32(x: F32) -> Bool {
+	let d = x as F64
+	math.IsFinite(d)
+}
+
+def Mesh3d {
+	pub fun Create(
+		name: String,
+		positions: List[F32],
+		normals: List[F32],
+		uvs: List[F32],
+		indices: List[U32],
+		limits: Render3dLimits
+	) -> Mesh3d ! Render3dError {
+		try limits.Validate()
+		if positions.Len() % 3 != 0 {
+			return .Err(Render3dError.New(.InvalidGeometry, "mesh: positions length must be a multiple of 3"))
+		}
+		let vCount = positions.Len() / 3
+		if vCount > limits.maxVerticesPerMesh {
+			return .Err(Render3dError.New(.InvalidGeometry, "mesh: vertex count exceeds maxVerticesPerMesh"))
+		}
+		if normals.Len() != 0 && normals.Len() != vCount * 3 {
+			return .Err(Render3dError.New(.InvalidGeometry, "mesh: normals length must match vertexCount * 3"))
+		}
+		if uvs.Len() != 0 && uvs.Len() != vCount * 2 {
+			return .Err(Render3dError.New(.InvalidGeometry, "mesh: uvs length must match vertexCount * 2"))
+		}
+		if indices.Len() % 3 != 0 {
+			return .Err(Render3dError.New(.InvalidGeometry, "mesh: indices length must be a multiple of 3"))
+		}
+		if indices.Len() > limits.maxIndicesPerMesh {
+			return .Err(Render3dError.New(.InvalidGeometry, "mesh: index count exceeds maxIndicesPerMesh"))
+		}
+		var pi: I64 = 0
+		for pi < positions.Len() {
+			if !IsFiniteF32(positions[pi]) {
+				return .Err(Render3dError.New(.InvalidGeometry, "mesh: non-finite vertex position"))
+			}
+			pi += 1
+		}
+		var ii: I64 = 0
+		for ii < indices.Len() {
+			if indices[ii] as I64 >= vCount {
+				return .Err(Render3dError.New(.InvalidGeometry, "mesh: index out of vertex bounds"))
+			}
+			ii += 1
+		}
+		var mesh = Mesh3d{
+			name: name
+			positions: positions
+			normals: normals
+			uvs: uvs
+			indices: indices
+			bounds: EmptyBounds()
+			sphere: EmptySphere()
+		}
+		mesh.RecomputeBounds()
+		.Ok(mesh)
+	}
+
+	pub fun VertexCount(self) -> I64 {
+		self.positions.Len() / 3
+	}
+
+	pub fun TriangleCount(self) -> I64 {
+		self.indices.Len() / 3
+	}
+
+	pub fun RecomputeBounds(var self) {
+		let vCount = self.VertexCount()
+		if vCount <= 0 {
+			self.bounds = EmptyBounds()
+			self.sphere = EmptySphere()
+			return
+		}
+		var minX = self.positions[0] as F64
+		var minY = self.positions[1] as F64
+		var minZ = self.positions[2] as F64
+		var maxX = minX
+		var maxY = minY
+		var maxZ = minZ
+		var i: I64 = 1
+		for i < vCount {
+			let b = i * 3
+			let x = self.positions[b] as F64
+			let y = self.positions[b + 1] as F64
+			let z = self.positions[b + 2] as F64
+			if x < minX {
+				minX = x
+			}
+			if y < minY {
+				minY = y
+			}
+			if z < minZ {
+				minZ = z
+			}
+			if x > maxX {
+				maxX = x
+			}
+			if y > maxY {
+				maxY = y
+			}
+			if z > maxZ {
+				maxZ = z
+			}
+			i += 1
+		}
+		let minV = vecmath.Vec3.New(minX, minY, minZ)
+		let maxV = vecmath.Vec3.New(maxX, maxY, maxZ)
+		let bounds = vecmath.Aabb3.New(minV, maxV)
+		let center = bounds.Center()
+		var maxDistSq: F64 = 0.0
+		i = 0
+		for i < vCount {
+			let b = i * 3
+			let p = vecmath.Vec3.New(
+				self.positions[b] as F64,
+				self.positions[b + 1] as F64,
+				self.positions[b + 2] as F64
+			)
+			let dSq = p.Sub(center).LenSq()
+			if dSq > maxDistSq {
+				maxDistSq = dSq
+			}
+			i += 1
+		}
+		self.bounds = bounds
+		self.sphere = vecmath.BoundingSphere.New(center, math.Sqrt(maxDistSq))
+	}
+
+	pub fun ComputeFlatNormals(var self) {
+		let vCount = self.VertexCount()
+		let out = List[F32].WithCapacity(vCount * 3)
+		var i: I64 = 0
+		for i < vCount * 3 {
+			out.Push(0.0f32)
+			i += 1
+		}
+		let triCount = self.TriangleCount()
+		var ti: I64 = 0
+		for ti < triCount {
+			let i0 = self.indices[ti * 3] as I64
+			let i1 = self.indices[ti * 3 + 1] as I64
+			let i2 = self.indices[ti * 3 + 2] as I64
+			if i0 >= vCount || i1 >= vCount || i2 >= vCount {
+				ti += 1
+				continue
+			}
+			let p0 = vecmath.Vec3.New(
+				self.positions[i0 * 3] as F64,
+				self.positions[i0 * 3 + 1] as F64,
+				self.positions[i0 * 3 + 2] as F64
+			)
+			let p1 = vecmath.Vec3.New(
+				self.positions[i1 * 3] as F64,
+				self.positions[i1 * 3 + 1] as F64,
+				self.positions[i1 * 3 + 2] as F64
+			)
+			let p2 = vecmath.Vec3.New(
+				self.positions[i2 * 3] as F64,
+				self.positions[i2 * 3 + 1] as F64,
+				self.positions[i2 * 3 + 2] as F64
+			)
+			let n = p1.Sub(p0).Cross(p2.Sub(p0)).Normalize()
+			let nx = n.x as F32
+			let ny = n.y as F32
+			let nz = n.z as F32
+			let idxs: Array[I64, 3] = [i0, i1, i2]
+			var k: I64 = 0
+			for k < 3 {
+				let vb = idxs[k] * 3
+				out.Set(vb, out[vb] + nx)
+				out.Set(vb + 1, out[vb + 1] + ny)
+				out.Set(vb + 2, out[vb + 2] + nz)
+				k += 1
+			}
+			ti += 1
+		}
+		i = 0
+		for i < vCount {
+			let vb = i * 3
+			let n = vecmath.Vec3.New(out[vb] as F64, out[vb + 1] as F64, out[vb + 2] as F64).Normalize()
+			if n.LenSq() > 1e-12 {
+				out.Set(vb, n.x as F32)
+				out.Set(vb + 1, n.y as F32)
+				out.Set(vb + 2, n.z as F32)
+			} else {
+				out.Set(vb, 0.0f32)
+				out.Set(vb + 1, 1.0f32)
+				out.Set(vb + 2, 0.0f32)
+			}
+			i += 1
+		}
+		self.normals = out
+	}
+}
+
+/// CPU texture stored as row-major packed `RGBA8888` (`U32` `0xRRGGBBAA`, straight alpha).
+pub struct Texture3d {
+	pub width: I64
+	pub height: I64
+	pub pixels: List[U32]
+	pub repeatWrap: Bool = true
+	pub linearFilter: Bool = true
+}
+
+def Texture3d {
+	/// Explicitly packs byte-ordered `[R, G, B, A]` `image.Image.pixels` into `U32` `0xRRGGBBAA`
+	/// (avoids little-endian `*U32` channel swaps).
+	pub fun FromImage(img: image.Image, limits: Render3dLimits) -> Texture3d ! Render3dError {
+		try limits.Validate()
+		if img.width <= 0 || img.height <= 0 {
+			return .Err(Render3dError.New(.TextureDecode, "texture: image dimensions must be > 0"))
+		}
+		if img.width > limits.maxTextureDim || img.height > limits.maxTextureDim {
+			return .Err(Render3dError.New(.LimitExceeded, "texture: image dimensions exceed maxTextureDim"))
+		}
+		let maxPixels = limits.maxTextureDim * limits.maxTextureDim
+		if img.height > maxPixels / img.width {
+			return .Err(Render3dError.New(.LimitExceeded, "texture: image pixel count exceeds budget"))
+		}
+		let pixelCount = img.width * img.height
+		let expectedBytes = pixelCount * 4
+		if img.pixels.Len() != expectedBytes {
+			return .Err(Render3dError.New(.TextureDecode, "texture: pixel byte count mismatch"))
+		}
+		let out = List[U32].WithCapacity(pixelCount)
+		var i: I64 = 0
+		for i < pixelCount {
+			let b = i * 4
+			let r = img.pixels[b] as U32
+			let g = img.pixels[b + 1] as U32
+			let bl = img.pixels[b + 2] as U32
+			let a = img.pixels[b + 3] as U32
+			out.Push((r << 24u32) | (g << 16u32) | (bl << 8u32) | a)
+			i += 1
+		}
+		.Ok(Texture3d{ width: img.width; height: img.height; pixels: out })
+	}
+
+	pub fun SolidColor(color: U32) -> Texture3d {
+		let px: List[U32] = [color]
+		Texture3d{
+			width: 1
+			height: 1
+			pixels: px
+			repeatWrap: true
+			linearFilter: false
+		}
+	}
+}
+
+/// Shading material model (`Unlit`, `BlinnPhong`, `PbrLite`).
+pub enum Material3d {
+	Unlit {
+		color: vecmath.Vec4
+		baseColorTexture: I32
+		doubleSided: Bool
+		transparent: Bool
+	}
+	BlinnPhong {
+		baseColor: vecmath.Vec4
+		specularColor: vecmath.Vec3
+		shininess: F32
+		baseColorTexture: I32
+		doubleSided: Bool
+		transparent: Bool
+	}
+	PbrLite {
+		baseColor: vecmath.Vec4
+		metallic: F32
+		roughness: F32
+		baseColorTexture: I32
+		normalTexture: I32
+		doubleSided: Bool
+		transparent: Bool
+	}
+}
+
+def Material3d {
+	pub fun DefaultUnlit(color: vecmath.Vec4) -> Material3d {
+		.Unlit{
+			color: color
+			baseColorTexture: -1
+			doubleSided: false
+			transparent: color.w < 0.999
+		}
+	}
+
+	pub fun DefaultBlinnPhong(baseColor: vecmath.Vec4, shininess: F32) -> Material3d {
+		.BlinnPhong{
+			baseColor: baseColor
+			specularColor: vecmath.Vec3.New(0.35, 0.35, 0.35)
+			shininess: shininess
+			baseColorTexture: -1
+			doubleSided: false
+			transparent: baseColor.w < 0.999
+		}
+	}
+
+	pub fun DefaultPbrLite(baseColor: vecmath.Vec4, metallic: F32, roughness: F32) -> Material3d {
+		.PbrLite{
+			baseColor: baseColor
+			metallic: metallic
+			roughness: roughness
+			baseColorTexture: -1
+			normalTexture: -1
+			doubleSided: false
+			transparent: baseColor.w < 0.999
+		}
+	}
+
+	pub fun IsTransparent(self) -> Bool {
+		match self {
+			.Unlit{ transparent: t } => t
+			.BlinnPhong{ transparent: t } => t
+			.PbrLite{ transparent: t } => t
+		}
+	}
+
+	pub fun IsDoubleSided(self) -> Bool {
+		match self {
+			.Unlit{ doubleSided: d } => d
+			.BlinnPhong{ doubleSided: d } => d
+			.PbrLite{ doubleSided: d } => d
+		}
+	}
+
+	pub fun KindTag(self) -> U8 {
+		match self {
+			.Unlit{} => 0u8
+			.BlinnPhong{} => 1u8
+			.PbrLite{} => 2u8
+		}
+	}
+}
+
+/// Scene light source definition.
+pub enum Light3d {
+	Directional {
+		direction: vecmath.Vec3
+		color: vecmath.Vec3
+		intensity: F32
+		castShadow: Bool
+	}
+	Point {
+		position: vecmath.Vec3
+		color: vecmath.Vec3
+		intensity: F32
+		range: F32
+	}
+	Hemisphere {
+		skyColor: vecmath.Vec3
+		groundColor: vecmath.Vec3
+		intensity: F32
+	}
+}
+
+/// Distance fog attenuation mode.
+pub enum FogMode3d {
+	None
+	Linear {
+		start: F32
+		end: F32
+	}
+	Exponential {
+		density: F32
+	}
+}
+
+/// Atmospheric fog parameters.
+pub struct Fog3d {
+	pub mode: FogMode3d = .None
+	pub color: vecmath.Vec3 = vecmath.Vec3.New(0.75, 0.82, 0.90)
+}
+
+/// Camera projection model.
+pub enum CameraProjection3d {
+	Perspective {
+		fovYRad: F64
+		aspect: F64
+		zNear: F64
+		zFar: F64
+	}
+	Orthographic {
+		left: F64
+		right: F64
+		bottom: F64
+		top: F64
+		zNear: F64
+		zFar: F64
+	}
+}
+
+/// Right-handed camera (`+Y` up, `-Z` forward).
+pub struct Camera3d {
+	pub eye: vecmath.Vec3 = vecmath.Vec3.New(0.0, 2.0, 5.0)
+	pub target: vecmath.Vec3 = vecmath.Vec3.Zero()
+	pub up: vecmath.Vec3 = vecmath.Vec3.UnitY()
+	pub projection: CameraProjection3d = .Perspective{
+		fovYRad: 0.7853981633974483
+		aspect: 1.7777777777777777
+		zNear: 0.1
+		zFar: 200.0
+	}
+}
+
+fun OrthographicZO(left: F64, right: F64, bottom: F64, top: F64, zNear: F64, zFar: F64) -> vecmath.Mat4 {
+	let rl = right - left
+	let tb = top - bottom
+	let fnSpan = zFar - zNear
+	if math.Abs(rl) <= 1e-12 || math.Abs(tb) <= 1e-12 || math.Abs(fnSpan) <= 1e-12 {
+		return vecmath.Mat4.Zero()
+	}
+	vecmath.Mat4.FromArray([
+		2.0 / rl, 0.0, 0.0, 0.0, 0.0, 2.0 / tb, 0.0, 0.0, 0.0, 0.0, -1.0 / fnSpan, 0.0,
+		-(right + left) / rl, -(top + bottom) / tb, -zNear / fnSpan, 1.0
+	])
+}
+
+def Camera3d {
+	pub fun ViewMatrix(self) -> vecmath.Mat4 {
+		vecmath.Mat4.LookAt(self.eye, self.target, self.up)
+	}
+
+	/// WebGPU / Vulkan / `SoftRenderer3d` projection (`z` in `[0, 1]`).
+	pub fun ProjectionMatrixZO(self) -> vecmath.Mat4 {
+		match self.projection {
+			.Perspective{ fovYRad: f; aspect: a; zNear: n; zFar: fr } => vecmath.Mat4.PerspectiveZO(f, a, n, fr)
+			.Orthographic{ left: l; right: r; bottom: b; top: t; zNear: n; zFar: fr } => OrthographicZO(l, r, b, t, n, fr)
+		}
+	}
+
+	/// OpenGL 3.3 Core projection (`z` in `[-1, 1]`).
+	pub fun ProjectionMatrixGL(self) -> vecmath.Mat4 {
+		match self.projection {
+			.Perspective{ fovYRad: f; aspect: a; zNear: n; zFar: fr } => vecmath.Mat4.Perspective(f, a, n, fr)
+			.Orthographic{ left: l; right: r; bottom: b; top: t; zNear: n; zFar: fr } => vecmath.Mat4.Orthographic(l, r, b, t, n, fr)
+		}
+	}
+
+	pub fun ViewProjMatrixZO(self) -> vecmath.Mat4 {
+		self.ProjectionMatrixZO().Mul(self.ViewMatrix())
+	}
+
+	pub fun ViewProjMatrixGL(self) -> vecmath.Mat4 {
+		self.ProjectionMatrixGL().Mul(self.ViewMatrix())
+	}
+
+	pub fun FrustumZO(self) -> vecmath.Frustum3 {
+		vecmath.Frustum3.FromViewProjZO(self.ViewProjMatrixZO())
+	}
+
+	pub fun FrustumGL(self) -> vecmath.Frustum3 {
+		vecmath.Frustum3.FromViewProj(self.ViewProjMatrixGL())
+	}
+
+	/// Generates a world-space picking ray from NDC coordinates `ndcX, ndcY` in `[-1, 1]`.
+	pub fun ScreenRay(self, ndcX: F64, ndcY: F64) -> vecmath.Ray3 {
+		let vp = self.ViewProjMatrixZO()
+		match vp.Inverse() {
+			.Some(inv) => {
+				let nearP = inv.TransformPoint3(vecmath.Vec3.New(ndcX, ndcY, 0.0))
+				let farP = inv.TransformPoint3(vecmath.Vec3.New(ndcX, ndcY, 1.0))
+				vecmath.Ray3.New(nearP, farP.Sub(nearP))
+			}
+			.None => {
+				let fwd = self.target.Sub(self.eye).Normalize()
+				vecmath.Ray3.New(self.eye, fwd)
+			}
+		}
+	}
+}

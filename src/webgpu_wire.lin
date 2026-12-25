@@ -1,0 +1,502 @@
+//! `LWG3` WebGPU zero-JSON little-endian binary command stream encoder & decoder.
+
+import core.bits
+import core.mem
+import vecmath
+
+pub const LWG3_VERSION: U8 = 1u8
+pub const LWG3_HEADER_BYTES: I64 = 16
+
+pub const LWG3_OP_CREATE_BUFFER: U8 = 0x01u8
+pub const LWG3_OP_WRITE_BUFFER: U8 = 0x02u8
+pub const LWG3_OP_DESTROY_BUFFER: U8 = 0x03u8
+pub const LWG3_OP_CREATE_TEXTURE_RGBA8: U8 = 0x04u8
+pub const LWG3_OP_DESTROY_TEXTURE: U8 = 0x05u8
+pub const LWG3_OP_BEGIN_PASS: U8 = 0x06u8
+pub const LWG3_OP_BIND_MATERIAL: U8 = 0x07u8
+pub const LWG3_OP_SET_FRAME_UNIFORMS: U8 = 0x08u8
+pub const LWG3_OP_DRAW_INDEXED: U8 = 0x09u8
+pub const LWG3_OP_END_PASS: U8 = 0x0Au8
+
+pub const LWG3_FLAG_CLEAR_COLOR: U8 = 0x01u8
+pub const LWG3_FLAG_CLEAR_DEPTH: U8 = 0x02u8
+pub const LWG3_FLAG_ENABLE_SHADOWS: U8 = 0x04u8
+
+/// Decoded `LWG3` 16-byte frame header.
+pub struct Lwg3Header {
+	pub version: U8
+	pub flags: U8
+	pub commandCount: U32
+	pub payloadBytes: U32
+}
+
+/// Binary command encoder writing an `LWG3` frame header followed by packed little-endian commands.
+pub struct Lwg3Writer {
+	pub buf: List[U8]
+	pub commandCount: U32
+	pub flags: U8
+	pub maxBytes: I64
+}
+
+fun PushU16LE(var buf: List[U8], v: U16) {
+	buf.Push((v & 0xffu16) as U8)
+	buf.Push(((v >> 8u16) & 0xffu16) as U8)
+}
+
+fun PushU32LE(var buf: List[U8], v: U32) {
+	buf.Push((v & 0xffu32) as U8)
+	buf.Push(((v >> 8u32) & 0xffu32) as U8)
+	buf.Push(((v >> 16u32) & 0xffu32) as U8)
+	buf.Push(((v >> 24u32) & 0xffu32) as U8)
+}
+
+fun PushI32LE(var buf: List[U8], v: I32) {
+	PushU32LE(var buf, v as U32)
+}
+
+fun PushF32LE(var buf: List[U8], v: F32) {
+	// SAFETY: pure IEEE-754 F32->U32 value bit reinterpretation (no raw pointers).
+	let bits: U32 = unsafe { mem.BitCast[U32, F32](v) }
+	PushU32LE(var buf, bits)
+}
+
+fun PushMat4F32LE(var buf: List[U8], m: vecmath.Mat4) {
+	var i: I64 = 0
+	for i < 16 {
+		PushF32LE(var buf, m.m[i] as F32)
+		i += 1
+	}
+}
+
+fun ReadU32LEAt(s: Slice[U8], off: I64) -> ?U32 {
+	bits.ReadU32LE(s, off)
+}
+
+fun ReadF32LEAt(s: Slice[U8], off: I64) -> ?F32 {
+	match bits.ReadU32LE(s, off) {
+		.Some(raw) => {
+			// SAFETY: pure IEEE-754 U32->F32 value bit reinterpretation (no raw pointers).
+			let f: F32 = unsafe { mem.BitCast[F32, U32](raw) }
+			.Some(f)
+		}
+		.None => .None
+	}
+}
+
+def Lwg3Writer {
+	pub fun New(flags: U8, maxBytes: I64) -> Lwg3Writer ! Render3dError {
+		if maxBytes < LWG3_HEADER_BYTES {
+			return .Err(Render3dError.New(.InvalidArgument, "lwg3: maxBytes must be >= 16"))
+		}
+		var buf: List[U8] = List[U8].WithCapacity(256)
+		// Magic "LWG3"
+		buf.Push(0x4Cu8)
+		buf.Push(0x57u8)
+		buf.Push(0x47u8)
+		buf.Push(0x33u8)
+		buf.Push(LWG3_VERSION)
+		buf.Push(flags)
+		PushU16LE(var buf, 0u16)
+		PushU32LE(var buf, 0u32)
+		PushU32LE(var buf, 0u32)
+		.Ok(Lwg3Writer{
+			buf: buf
+			commandCount: 0u32
+			flags: flags
+			maxBytes: maxBytes
+		})
+	}
+
+	fun ReserveExtra(self, extra: I64) -> Unit ! Render3dError {
+		if extra < 0 || extra > self.maxBytes - self.buf.Len() {
+			return .Err(Render3dError.New(.LimitExceeded, "lwg3: command stream exceeds maxCommandBytes"))
+		}
+		.Ok(.())
+	}
+
+	pub fun CreateBuffer(var self, bufId: U32, usage: U32, data: Slice[U8]) -> Unit ! Render3dError {
+		try self.ReserveExtra(13 + data.Len())
+		self.buf.Push(LWG3_OP_CREATE_BUFFER)
+		PushU32LE(var self.buf, bufId)
+		PushU32LE(var self.buf, usage)
+		PushU32LE(var self.buf, data.Len() as U32)
+		self.buf.AppendSlice(data)
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun WriteBuffer(var self, bufId: U32, dstOffset: U32, data: Slice[U8]) -> Unit ! Render3dError {
+		try self.ReserveExtra(13 + data.Len())
+		self.buf.Push(LWG3_OP_WRITE_BUFFER)
+		PushU32LE(var self.buf, bufId)
+		PushU32LE(var self.buf, dstOffset)
+		PushU32LE(var self.buf, data.Len() as U32)
+		self.buf.AppendSlice(data)
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun DestroyBuffer(var self, bufId: U32) -> Unit ! Render3dError {
+		try self.ReserveExtra(5)
+		self.buf.Push(LWG3_OP_DESTROY_BUFFER)
+		PushU32LE(var self.buf, bufId)
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun CreateTextureRgba8(
+		var self,
+		texId: U32,
+		width: U32,
+		height: U32,
+		flags: U32,
+		rgbaBytes: Slice[U8]
+	) -> Unit ! Render3dError {
+		let w = width as I64
+		let h = height as I64
+		if w <= 0 || h <= 0 || h > self.maxBytes / 4 / w {
+			return .Err(Render3dError.New(.LimitExceeded, "lwg3: texture dimensions overflow budget"))
+		}
+		if rgbaBytes.Len() != w * h * 4 {
+			return .Err(Render3dError.New(.InvalidArgument, "lwg3: rgbaBytes length mismatch"))
+		}
+		try self.ReserveExtra(17 + rgbaBytes.Len())
+		self.buf.Push(LWG3_OP_CREATE_TEXTURE_RGBA8)
+		PushU32LE(var self.buf, texId)
+		PushU32LE(var self.buf, width)
+		PushU32LE(var self.buf, height)
+		PushU32LE(var self.buf, flags)
+		self.buf.AppendSlice(rgbaBytes)
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun DestroyTexture(var self, texId: U32) -> Unit ! Render3dError {
+		try self.ReserveExtra(5)
+		self.buf.Push(LWG3_OP_DESTROY_TEXTURE)
+		PushU32LE(var self.buf, texId)
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun BeginPass(
+		var self,
+		clearR: F32,
+		clearG: F32,
+		clearB: F32,
+		clearA: F32,
+		clearDepth: F32,
+		vpX: U32,
+		vpY: U32,
+		vpW: U32,
+		vpH: U32
+	) -> Unit ! Render3dError {
+		try self.ReserveExtra(37)
+		self.buf.Push(LWG3_OP_BEGIN_PASS)
+		PushF32LE(var self.buf, clearR)
+		PushF32LE(var self.buf, clearG)
+		PushF32LE(var self.buf, clearB)
+		PushF32LE(var self.buf, clearA)
+		PushF32LE(var self.buf, clearDepth)
+		PushU32LE(var self.buf, vpX)
+		PushU32LE(var self.buf, vpY)
+		PushU32LE(var self.buf, vpW)
+		PushU32LE(var self.buf, vpH)
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun BindMaterial(var self, mat: Material3d) -> Unit ! Render3dError {
+		try self.ReserveExtra(45)
+		self.buf.Push(LWG3_OP_BIND_MATERIAL)
+		self.buf.Push(mat.KindTag())
+		var flags: U8 = 0u8
+		if mat.IsDoubleSided() {
+			flags = flags | 1u8
+		}
+		if mat.IsTransparent() {
+			flags = flags | 2u8
+		}
+		self.buf.Push(flags)
+		PushU16LE(var self.buf, 0u16)
+		match mat {
+			.Unlit{ color: c; baseColorTexture: bt } => {
+				PushF32LE(var self.buf, c.x as F32)
+				PushF32LE(var self.buf, c.y as F32)
+				PushF32LE(var self.buf, c.z as F32)
+				PushF32LE(var self.buf, c.w as F32)
+				PushF32LE(var self.buf, 0.0f32)
+				PushF32LE(var self.buf, 0.0f32)
+				PushF32LE(var self.buf, 0.0f32)
+				PushF32LE(var self.buf, 0.0f32)
+				PushI32LE(var self.buf, bt)
+				PushI32LE(var self.buf, -1i32)
+			}
+			.BlinnPhong{ baseColor: c; specularColor: sc; shininess: sh; baseColorTexture: bt } => {
+				PushF32LE(var self.buf, c.x as F32)
+				PushF32LE(var self.buf, c.y as F32)
+				PushF32LE(var self.buf, c.z as F32)
+				PushF32LE(var self.buf, c.w as F32)
+				PushF32LE(var self.buf, sc.x as F32)
+				PushF32LE(var self.buf, sc.y as F32)
+				PushF32LE(var self.buf, sc.z as F32)
+				PushF32LE(var self.buf, sh)
+				PushI32LE(var self.buf, bt)
+				PushI32LE(var self.buf, -1i32)
+			}
+			.PbrLite{ baseColor: c; metallic: met; roughness: rough; baseColorTexture: bt; normalTexture: nt } => {
+				PushF32LE(var self.buf, c.x as F32)
+				PushF32LE(var self.buf, c.y as F32)
+				PushF32LE(var self.buf, c.z as F32)
+				PushF32LE(var self.buf, c.w as F32)
+				PushF32LE(var self.buf, met)
+				PushF32LE(var self.buf, rough)
+				PushF32LE(var self.buf, 0.0f32)
+				PushF32LE(var self.buf, 0.0f32)
+				PushI32LE(var self.buf, bt)
+				PushI32LE(var self.buf, nt)
+			}
+		}
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun SetFrameUniforms(
+		var self,
+		viewProjZO: vecmath.Mat4,
+		scene: Scene3d,
+		camPos: vecmath.Vec3
+	) -> Unit ! Render3dError {
+		let lightCount = scene.lights.Len()
+		let extra = 1 + 64 + 16 + 32 + 4 + lightCount * 48
+		try self.ReserveExtra(extra)
+		self.buf.Push(LWG3_OP_SET_FRAME_UNIFORMS)
+		PushMat4F32LE(var self.buf, viewProjZO)
+		PushF32LE(var self.buf, camPos.x as F32)
+		PushF32LE(var self.buf, camPos.y as F32)
+		PushF32LE(var self.buf, camPos.z as F32)
+		PushF32LE(var self.buf, 1.0f32)
+		PushF32LE(var self.buf, scene.ambientColor.x as F32)
+		PushF32LE(var self.buf, scene.ambientColor.y as F32)
+		PushF32LE(var self.buf, scene.ambientColor.z as F32)
+		PushF32LE(var self.buf, 1.0f32)
+		PushF32LE(var self.buf, scene.fog.color.x as F32)
+		PushF32LE(var self.buf, scene.fog.color.y as F32)
+		PushF32LE(var self.buf, scene.fog.color.z as F32)
+		match scene.fog.mode {
+			.None => PushF32LE(var self.buf, 0.0f32)
+			.Linear{} => PushF32LE(var self.buf, 1.0f32)
+			.Exponential{} => PushF32LE(var self.buf, 2.0f32)
+		}
+		PushU32LE(var self.buf, lightCount as U32)
+		var li: I64 = 0
+		for li < lightCount {
+			match scene.lights[li] {
+				.Directional{ direction: d; color: c; intensity: inten; castShadow: cs } => {
+					PushF32LE(var self.buf, d.x as F32)
+					PushF32LE(var self.buf, d.y as F32)
+					PushF32LE(var self.buf, d.z as F32)
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, c.x as F32)
+					PushF32LE(var self.buf, c.y as F32)
+					PushF32LE(var self.buf, c.z as F32)
+					PushF32LE(var self.buf, inten)
+					PushF32LE(var self.buf, if cs { 1.0f32 } else { 0.0f32 })
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, 0.0f32)
+				}
+				.Point{ position: p; color: c; intensity: inten; range: rng } => {
+					PushF32LE(var self.buf, p.x as F32)
+					PushF32LE(var self.buf, p.y as F32)
+					PushF32LE(var self.buf, p.z as F32)
+					PushF32LE(var self.buf, 1.0f32)
+					PushF32LE(var self.buf, c.x as F32)
+					PushF32LE(var self.buf, c.y as F32)
+					PushF32LE(var self.buf, c.z as F32)
+					PushF32LE(var self.buf, inten)
+					PushF32LE(var self.buf, rng)
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, 0.0f32)
+				}
+				.Hemisphere{ skyColor: sky; groundColor: gnd; intensity: inten } => {
+					PushF32LE(var self.buf, sky.x as F32)
+					PushF32LE(var self.buf, sky.y as F32)
+					PushF32LE(var self.buf, sky.z as F32)
+					PushF32LE(var self.buf, 2.0f32)
+					PushF32LE(var self.buf, gnd.x as F32)
+					PushF32LE(var self.buf, gnd.y as F32)
+					PushF32LE(var self.buf, gnd.z as F32)
+					PushF32LE(var self.buf, inten)
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, 0.0f32)
+					PushF32LE(var self.buf, 0.0f32)
+				}
+			}
+			li += 1
+		}
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun DrawIndexed(
+		var self,
+		vbId: U32,
+		ibId: U32,
+		indexCount: U32,
+		model: vecmath.Mat4,
+		normalMat: vecmath.Mat3
+	) -> Unit ! Render3dError {
+		try self.ReserveExtra(1 + 12 + 64 + 64)
+		self.buf.Push(LWG3_OP_DRAW_INDEXED)
+		PushU32LE(var self.buf, vbId)
+		PushU32LE(var self.buf, ibId)
+		PushU32LE(var self.buf, indexCount)
+		PushMat4F32LE(var self.buf, model)
+		PushMat4F32LE(var self.buf, vecmath.Mat4.FromMat3(normalMat))
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun EndPass(var self) -> Unit ! Render3dError {
+		try self.ReserveExtra(1)
+		self.buf.Push(LWG3_OP_END_PASS)
+		self.commandCount += 1u32
+		.Ok(.())
+	}
+
+	pub fun Finish(var self) -> List[U8] {
+		let payload = (self.buf.Len() - LWG3_HEADER_BYTES) as U32
+		fixed (self.buf) {
+			// SAFETY: header is always 16 bytes written in New(); fixed pins self.buf.
+			unsafe {
+				bits.WriteU32LE(self.buf.AsPtr(), 8, self.commandCount)
+				bits.WriteU32LE(self.buf.AsPtr(), 12, payload)
+			}
+		}
+		self.buf
+	}
+}
+
+/// Validates and parses an `LWG3` frame header from `bytes`.
+pub fun ParseLwg3Header(bytes: Slice[U8], maxCommandBytes: I64) -> Lwg3Header ! Render3dError {
+	if bytes.Len() < LWG3_HEADER_BYTES {
+		return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated header"))
+	}
+	if bytes[0] != 0x4Cu8 || bytes[1] != 0x57u8 || bytes[2] != 0x47u8 || bytes[3] != 0x33u8 {
+		return .Err(Render3dError.New(.InvalidArgument, "lwg3: invalid magic bytes"))
+	}
+	let ver = bytes[4]
+	if ver != LWG3_VERSION {
+		return .Err(Render3dError.New(.InvalidArgument, "lwg3: unsupported version"))
+	}
+	let cmdCount = match ReadU32LEAt(bytes, 8) {
+		.Some(v) => v
+		.None => return .Err(Render3dError.New(.OutOfBounds, "lwg3: cannot read commandCount"))
+	}
+	let payload = match ReadU32LEAt(bytes, 12) {
+		.Some(v) => v
+		.None => return .Err(Render3dError.New(.OutOfBounds, "lwg3: cannot read payloadBytes"))
+	}
+	let payloadI64 = payload as I64
+	if payloadI64 > maxCommandBytes {
+		return .Err(Render3dError.New(.LimitExceeded, "lwg3: payloadBytes exceeds maxCommandBytes"))
+	}
+	if bytes.Len() - LWG3_HEADER_BYTES < payloadI64 {
+		return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated payload"))
+	}
+	.Ok(Lwg3Header{
+		version: ver
+		flags: bytes[5]
+		commandCount: cmdCount
+		payloadBytes: payload
+	})
+}
+
+/// Validates every command opcode and length inside an `LWG3` binary stream, returning the parsed opcode list.
+pub fun ValidateLwg3Stream(bytes: Slice[U8], maxCommandBytes: I64) -> List[U8] ! Render3dError {
+	let hdr = try ParseLwg3Header(bytes, maxCommandBytes)
+	let end = LWG3_HEADER_BYTES + hdr.payloadBytes as I64
+	var off: I64 = LWG3_HEADER_BYTES
+	let ops: List[U8] = []
+	var count: U32 = 0u32
+	for off < end {
+		let op = bytes[off]
+		off += 1
+		if op == LWG3_OP_CREATE_BUFFER || op == LWG3_OP_WRITE_BUFFER {
+			if end - off < 12 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated buffer command"))
+			}
+			let byteLen = match ReadU32LEAt(bytes, off + 8) {
+				.Some(v) => v as I64
+				.None => return .Err(Render3dError.New(.OutOfBounds, "lwg3: bad buffer length"))
+			}
+			off += 12
+			if byteLen > end - off {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated buffer payload"))
+			}
+			off += byteLen
+		} else if op == LWG3_OP_DESTROY_BUFFER || op == LWG3_OP_DESTROY_TEXTURE {
+			if end - off < 4 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated destroy command"))
+			}
+			off += 4
+		} else if op == LWG3_OP_CREATE_TEXTURE_RGBA8 {
+			if end - off < 16 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated texture command"))
+			}
+			let w = match ReadU32LEAt(bytes, off + 4) {
+				.Some(v) => v as I64
+				.None => 0
+			}
+			let h = match ReadU32LEAt(bytes, off + 8) {
+				.Some(v) => v as I64
+				.None => 0
+			}
+			if w <= 0 || h <= 0 || h > (end - off - 16) / 4 / w {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated texture payload"))
+			}
+			off += 16 + w * h * 4
+		} else if op == LWG3_OP_BEGIN_PASS {
+			if end - off < 36 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated BEGIN_PASS"))
+			}
+			off += 36
+		} else if op == LWG3_OP_BIND_MATERIAL {
+			if end - off < 44 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated BIND_MATERIAL"))
+			}
+			off += 44
+		} else if op == LWG3_OP_SET_FRAME_UNIFORMS {
+			if end - off < 116 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated SET_FRAME_UNIFORMS"))
+			}
+			let lc = match ReadU32LEAt(bytes, off + 112) {
+				.Some(v) => v as I64
+				.None => 0
+			}
+			off += 116
+			if lc > (end - off) / 48 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated light array"))
+			}
+			off += lc * 48
+		} else if op == LWG3_OP_DRAW_INDEXED {
+			if end - off < 140 {
+				return .Err(Render3dError.New(.OutOfBounds, "lwg3: truncated DRAW_INDEXED"))
+			}
+			off += 140
+		} else if op == LWG3_OP_END_PASS {
+			// no payload
+		} else {
+			return .Err(Render3dError.New(.InvalidArgument, "lwg3: unknown opcode"))
+		}
+		ops.Push(op)
+		count += 1u32
+	}
+	if count != hdr.commandCount {
+		return .Err(Render3dError.New(.InvalidArgument, "lwg3: commandCount mismatch"))
+	}
+	.Ok(ops)
+}

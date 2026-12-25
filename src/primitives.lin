@@ -1,0 +1,434 @@
+//! Procedural 3D geometry generators (`Box`, `Sphere`, `Plane`, `Cylinder`, `Torus`, `Grid`, `Axes`).
+//! All triangle meshes use right-handed CCW outward winding.
+
+import core.math
+import vecmath
+
+const PI_F64: F64 = 3.141592653589793
+const TAU_F64: F64 = 6.283185307179586
+
+fun PushVert(
+	var pos: List[F32],
+	var norm: List[F32],
+	var uv: List[F32],
+	x: F64,
+	y: F64,
+	z: F64,
+	nx: F64,
+	ny: F64,
+	nz: F64,
+	u: F64,
+	v: F64
+) {
+	pos.Push(x as F32)
+	pos.Push(y as F32)
+	pos.Push(z as F32)
+	norm.Push(nx as F32)
+	norm.Push(ny as F32)
+	norm.Push(nz as F32)
+	uv.Push(u as F32)
+	uv.Push(v as F32)
+}
+
+fun PushQuadCCW(var indices: List[U32], a: U32, b: U32, c: U32, d: U32) {
+	indices.Push(a)
+	indices.Push(b)
+	indices.Push(c)
+	indices.Push(a)
+	indices.Push(c)
+	indices.Push(d)
+}
+
+fun FinalizeMesh(name: String, pos: List[F32], norm: List[F32], uv: List[F32], indices: List[U32]) -> Mesh3d {
+	var m = Mesh3d{
+		name: name
+		positions: pos
+		normals: norm
+		uvs: uv
+		indices: indices
+		bounds: vecmath.Aabb3.New(vecmath.Vec3.Zero(), vecmath.Vec3.Zero())
+		sphere: vecmath.BoundingSphere.New(vecmath.Vec3.Zero(), 0.0)
+	}
+	m.RecomputeBounds()
+	m
+}
+
+def Mesh3d {
+	/// Axis-aligned box centered at the origin with CCW outward normals (24 vertices, 12 triangles).
+	pub fun Box(width: F64, height: F64, depth: F64) -> Mesh3d {
+		let hx = math.Max(width, 0.0) * 0.5
+		let hy = math.Max(height, 0.0) * 0.5
+		let hz = math.Max(depth, 0.0) * 0.5
+		var pos: List[F32] = List[F32].WithCapacity(72)
+		var norm: List[F32] = List[F32].WithCapacity(72)
+		var uv: List[F32] = List[F32].WithCapacity(48)
+		var idx: List[U32] = List[U32].WithCapacity(36)
+
+		// +Z front
+		PushVert(var pos, var norm, var uv, -hx, -hy, hz, 0.0, 0.0, 1.0, 0.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, -hy, hz, 0.0, 0.0, 1.0, 1.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, hy, hz, 0.0, 0.0, 1.0, 1.0, 0.0)
+		PushVert(var pos, var norm, var uv, -hx, hy, hz, 0.0, 0.0, 1.0, 0.0, 0.0)
+		PushQuadCCW(var idx, 0u32, 1u32, 2u32, 3u32)
+
+		// -Z back
+		PushVert(var pos, var norm, var uv, hx, -hy, -hz, 0.0, 0.0, -1.0, 0.0, 1.0)
+		PushVert(var pos, var norm, var uv, -hx, -hy, -hz, 0.0, 0.0, -1.0, 1.0, 1.0)
+		PushVert(var pos, var norm, var uv, -hx, hy, -hz, 0.0, 0.0, -1.0, 1.0, 0.0)
+		PushVert(var pos, var norm, var uv, hx, hy, -hz, 0.0, 0.0, -1.0, 0.0, 0.0)
+		PushQuadCCW(var idx, 4u32, 5u32, 6u32, 7u32)
+
+		// +X right
+		PushVert(var pos, var norm, var uv, hx, -hy, hz, 1.0, 0.0, 0.0, 0.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, -hy, -hz, 1.0, 0.0, 0.0, 1.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, hy, -hz, 1.0, 0.0, 0.0, 1.0, 0.0)
+		PushVert(var pos, var norm, var uv, hx, hy, hz, 1.0, 0.0, 0.0, 0.0, 0.0)
+		PushQuadCCW(var idx, 8u32, 9u32, 10u32, 11u32)
+
+		// -X left
+		PushVert(var pos, var norm, var uv, -hx, -hy, -hz, -1.0, 0.0, 0.0, 0.0, 1.0)
+		PushVert(var pos, var norm, var uv, -hx, -hy, hz, -1.0, 0.0, 0.0, 1.0, 1.0)
+		PushVert(var pos, var norm, var uv, -hx, hy, hz, -1.0, 0.0, 0.0, 1.0, 0.0)
+		PushVert(var pos, var norm, var uv, -hx, hy, -hz, -1.0, 0.0, 0.0, 0.0, 0.0)
+		PushQuadCCW(var idx, 12u32, 13u32, 14u32, 15u32)
+
+		// +Y top
+		PushVert(var pos, var norm, var uv, -hx, hy, hz, 0.0, 1.0, 0.0, 0.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, hy, hz, 0.0, 1.0, 0.0, 1.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, hy, -hz, 0.0, 1.0, 0.0, 1.0, 0.0)
+		PushVert(var pos, var norm, var uv, -hx, hy, -hz, 0.0, 1.0, 0.0, 0.0, 0.0)
+		PushQuadCCW(var idx, 16u32, 17u32, 18u32, 19u32)
+
+		// -Y bottom
+		PushVert(var pos, var norm, var uv, -hx, -hy, -hz, 0.0, -1.0, 0.0, 0.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, -hy, -hz, 0.0, -1.0, 0.0, 1.0, 1.0)
+		PushVert(var pos, var norm, var uv, hx, -hy, hz, 0.0, -1.0, 0.0, 1.0, 0.0)
+		PushVert(var pos, var norm, var uv, -hx, -hy, hz, 0.0, -1.0, 0.0, 0.0, 0.0)
+		PushQuadCCW(var idx, 20u32, 21u32, 22u32, 23u32)
+
+		FinalizeMesh("Box", pos, norm, uv, idx)
+	}
+
+	/// UV sphere centered at the origin with outward CCW winding.
+	pub fun Sphere(radius: F64, segments: I64, rings: I64) -> Mesh3d {
+		let r = math.Max(radius, 0.0)
+		let segs = math.MaxI64(segments, 3)
+		let rgs = math.MaxI64(rings, 2)
+		let vertCount = (rgs + 1) * (segs + 1)
+		var pos: List[F32] = List[F32].WithCapacity(vertCount * 3)
+		var norm: List[F32] = List[F32].WithCapacity(vertCount * 3)
+		var uv: List[F32] = List[F32].WithCapacity(vertCount * 2)
+		var idx: List[U32] = List[U32].WithCapacity(rgs * segs * 6)
+
+		var iy: I64 = 0
+		for iy <= rgs {
+			let v = iy as F64 / rgs as F64
+			let phi = v * PI_F64
+			let sinPhi = math.Sin(phi)
+			let cosPhi = math.Cos(phi)
+			var ix: I64 = 0
+			for ix <= segs {
+				let u = ix as F64 / segs as F64
+				let theta = u * TAU_F64
+				let nx = -math.Cos(theta) * sinPhi
+				let ny = cosPhi
+				let nz = math.Sin(theta) * sinPhi
+				PushVert(var pos, var norm, var uv, nx * r, ny * r, nz * r, nx, ny, nz, u, v)
+				ix += 1
+			}
+			iy += 1
+		}
+		let stride = segs + 1
+		iy = 0
+		for iy < rgs {
+			var ix: I64 = 0
+			for ix < segs {
+				let a = (iy * stride + ix) as U32
+				let b = (iy * stride + ix + 1) as U32
+				let c = ((iy + 1) * stride + ix + 1) as U32
+				let d = ((iy + 1) * stride + ix) as U32
+				PushQuadCCW(var idx, a, d, c, b)
+				ix += 1
+			}
+			iy += 1
+		}
+		FinalizeMesh("Sphere", pos, norm, uv, idx)
+	}
+
+	/// Horizontal plane in the XZ plane facing `+Y`.
+	pub fun Plane(width: F64, depth: F64, segX: I64, segZ: I64) -> Mesh3d {
+		let w = math.Max(width, 0.0)
+		let d = math.Max(depth, 0.0)
+		let sx = math.MaxI64(segX, 1)
+		let sz = math.MaxI64(segZ, 1)
+		let vertCount = (sx + 1) * (sz + 1)
+		var pos: List[F32] = List[F32].WithCapacity(vertCount * 3)
+		var norm: List[F32] = List[F32].WithCapacity(vertCount * 3)
+		var uv: List[F32] = List[F32].WithCapacity(vertCount * 2)
+		var idx: List[U32] = List[U32].WithCapacity(sx * sz * 6)
+
+		var iz: I64 = 0
+		for iz <= sz {
+			let v = iz as F64 / sz as F64
+			let z = (v - 0.5) * d
+			var ix: I64 = 0
+			for ix <= sx {
+				let u = ix as F64 / sx as F64
+				let x = (u - 0.5) * w
+				PushVert(var pos, var norm, var uv, x, 0.0, z, 0.0, 1.0, 0.0, u, v)
+				ix += 1
+			}
+			iz += 1
+		}
+		let stride = sx + 1
+		iz = 0
+		for iz < sz {
+			var ix: I64 = 0
+			for ix < sx {
+				let a = (iz * stride + ix) as U32
+				let b = (iz * stride + ix + 1) as U32
+				let c = ((iz + 1) * stride + ix + 1) as U32
+				let dIdx = ((iz + 1) * stride + ix) as U32
+				PushQuadCCW(var idx, a, dIdx, c, b)
+				ix += 1
+			}
+			iz += 1
+		}
+		FinalizeMesh("Plane", pos, norm, uv, idx)
+	}
+
+	/// Capped cylinder/frustum aligned along `+Y`, centered at the origin.
+	pub fun Cylinder(radiusTop: F64, radiusBottom: F64, height: F64, radialSegments: I64) -> Mesh3d {
+		let rt = math.Max(radiusTop, 0.0)
+		let rb = math.Max(radiusBottom, 0.0)
+		let h = math.Max(height, 0.0)
+		let halfH = h * 0.5
+		let segs = math.MaxI64(radialSegments, 3)
+		var pos: List[F32] = List[F32].WithCapacity((segs + 1) * 4 * 3)
+		var norm: List[F32] = List[F32].WithCapacity((segs + 1) * 4 * 3)
+		var uv: List[F32] = List[F32].WithCapacity((segs + 1) * 4 * 2)
+		var idx: List[U32] = List[U32].WithCapacity(segs * 12)
+
+		let slope = if h > 1e-12 { (rb - rt) / h } else { 0.0 }
+		var i: I64 = 0
+		for i <= segs {
+			let u = i as F64 / segs as F64
+			let theta = u * TAU_F64
+			let sinT = math.Sin(theta)
+			let cosT = math.Cos(theta)
+			let nLen = math.Sqrt(1.0 + slope * slope)
+			let nx = sinT / nLen
+			let ny = slope / nLen
+			let nz = cosT / nLen
+			PushVert(var pos, var norm, var uv, rt * sinT, halfH, rt * cosT, nx, ny, nz, u, 0.0)
+			PushVert(var pos, var norm, var uv, rb * sinT, -halfH, rb * cosT, nx, ny, nz, u, 1.0)
+			i += 1
+		}
+		i = 0
+		for i < segs {
+			let a = (i * 2) as U32
+			let b = (i * 2 + 1) as U32
+			let c = ((i + 1) * 2 + 1) as U32
+			let d = ((i + 1) * 2) as U32
+			PushQuadCCW(var idx, a, b, c, d)
+			i += 1
+		}
+
+		// Top cap
+		if rt > 0.0 {
+			let centerIdx = (pos.Len() / 3) as U32
+			PushVert(var pos, var norm, var uv, 0.0, halfH, 0.0, 0.0, 1.0, 0.0, 0.5, 0.5)
+			let ringStart = (pos.Len() / 3) as U32
+			i = 0
+			for i <= segs {
+				let u = i as F64 / segs as F64
+				let theta = u * TAU_F64
+				let s = math.Sin(theta)
+				let c = math.Cos(theta)
+				PushVert(var pos, var norm, var uv, rt * s, halfH, rt * c, 0.0, 1.0, 0.0, s * 0.5 + 0.5, c * 0.5 + 0.5)
+				i += 1
+			}
+			i = 0
+			for i < segs {
+				idx.Push(centerIdx)
+				idx.Push(ringStart + i as U32)
+				idx.Push(ringStart + (i + 1) as U32)
+				i += 1
+			}
+		}
+
+		// Bottom cap
+		if rb > 0.0 {
+			let centerIdx = (pos.Len() / 3) as U32
+			PushVert(var pos, var norm, var uv, 0.0, -halfH, 0.0, 0.0, -1.0, 0.0, 0.5, 0.5)
+			let ringStart = (pos.Len() / 3) as U32
+			i = 0
+			for i <= segs {
+				let u = i as F64 / segs as F64
+				let theta = u * TAU_F64
+				let s = math.Sin(theta)
+				let c = math.Cos(theta)
+				PushVert(
+					var pos,
+					var norm,
+					var uv,
+					rb * s,
+					-halfH,
+					rb * c,
+					0.0,
+					-1.0,
+					0.0,
+					s * 0.5 + 0.5,
+					c * 0.5 + 0.5
+				)
+				i += 1
+			}
+			i = 0
+			for i < segs {
+				idx.Push(centerIdx)
+				idx.Push(ringStart + (i + 1) as U32)
+				idx.Push(ringStart + i as U32)
+				i += 1
+			}
+		}
+
+		FinalizeMesh("Cylinder", pos, norm, uv, idx)
+	}
+
+	/// Torus lying in the XZ plane centered at the origin.
+	pub fun Torus(majorRadius: F64, minorRadius: F64, radialSegments: I64, tubularSegments: I64) -> Mesh3d {
+		let rMaj = math.Max(majorRadius, 0.0)
+		let rMin = math.Max(minorRadius, 0.0)
+		let rSeg = math.MaxI64(radialSegments, 3)
+		let tSeg = math.MaxI64(tubularSegments, 3)
+		let vertCount = (rSeg + 1) * (tSeg + 1)
+		var pos: List[F32] = List[F32].WithCapacity(vertCount * 3)
+		var norm: List[F32] = List[F32].WithCapacity(vertCount * 3)
+		var uv: List[F32] = List[F32].WithCapacity(vertCount * 2)
+		var idx: List[U32] = List[U32].WithCapacity(rSeg * tSeg * 6)
+
+		var j: I64 = 0
+		for j <= rSeg {
+			let v = j as F64 / rSeg as F64
+			let phi = v * TAU_F64
+			let cosP = math.Cos(phi)
+			let sinP = math.Sin(phi)
+			var i: I64 = 0
+			for i <= tSeg {
+				let u = i as F64 / tSeg as F64
+				let theta = u * TAU_F64
+				let cosT = math.Cos(theta)
+				let sinT = math.Sin(theta)
+				let ringR = rMaj + rMin * cosP
+				let x = ringR * cosT
+				let y = rMin * sinP
+				let z = ringR * sinT
+				let nx = cosP * cosT
+				let ny = sinP
+				let nz = cosP * sinT
+				PushVert(var pos, var norm, var uv, x, y, z, nx, ny, nz, u, v)
+				i += 1
+			}
+			j += 1
+		}
+		let stride = tSeg + 1
+		j = 0
+		for j < rSeg {
+			var i: I64 = 0
+			for i < tSeg {
+				let a = (j * stride + i) as U32
+				let b = (j * stride + i + 1) as U32
+				let c = ((j + 1) * stride + i + 1) as U32
+				let d = ((j + 1) * stride + i) as U32
+				PushQuadCCW(var idx, a, d, c, b)
+				i += 1
+			}
+			j += 1
+		}
+		FinalizeMesh("Torus", pos, norm, uv, idx)
+	}
+
+	/// Thin-quad grid helper mesh lying on `y = 0` centered at the origin.
+	pub fun Grid(size: F64, divisions: I64) -> Mesh3d {
+		let s = math.Max(size, 0.01)
+		let divs = math.MaxI64(divisions, 1)
+		let half = s * 0.5
+		let step = s / divs as F64
+		let lineHalfW = math.Max(s * 0.0025, 0.002)
+		let lineCount = (divs + 1) * 2
+		var pos: List[F32] = List[F32].WithCapacity(lineCount * 12)
+		var norm: List[F32] = List[F32].WithCapacity(lineCount * 12)
+		var uv: List[F32] = List[F32].WithCapacity(lineCount * 8)
+		var idx: List[U32] = List[U32].WithCapacity(lineCount * 6)
+
+		var k: I64 = 0
+		for k <= divs {
+			let c = -half + k as F64 * step
+			// Strip parallel to Z
+			let baseZ = (pos.Len() / 3) as U32
+			PushVert(var pos, var norm, var uv, c - lineHalfW, 0.0, -half, 0.0, 1.0, 0.0, 0.0, 0.0)
+			PushVert(var pos, var norm, var uv, c + lineHalfW, 0.0, -half, 0.0, 1.0, 0.0, 1.0, 0.0)
+			PushVert(var pos, var norm, var uv, c + lineHalfW, 0.0, half, 0.0, 1.0, 0.0, 1.0, 1.0)
+			PushVert(var pos, var norm, var uv, c - lineHalfW, 0.0, half, 0.0, 1.0, 0.0, 0.0, 1.0)
+			PushQuadCCW(var idx, baseZ, baseZ + 3u32, baseZ + 2u32, baseZ + 1u32)
+
+			// Strip parallel to X
+			let baseX = (pos.Len() / 3) as U32
+			PushVert(var pos, var norm, var uv, -half, 0.0, c - lineHalfW, 0.0, 1.0, 0.0, 0.0, 0.0)
+			PushVert(var pos, var norm, var uv, half, 0.0, c - lineHalfW, 0.0, 1.0, 0.0, 1.0, 0.0)
+			PushVert(var pos, var norm, var uv, half, 0.0, c + lineHalfW, 0.0, 1.0, 0.0, 1.0, 1.0)
+			PushVert(var pos, var norm, var uv, -half, 0.0, c + lineHalfW, 0.0, 1.0, 0.0, 0.0, 1.0)
+			PushQuadCCW(var idx, baseX, baseX + 3u32, baseX + 2u32, baseX + 1u32)
+			k += 1
+		}
+		FinalizeMesh("Grid", pos, norm, uv, idx)
+	}
+
+	/// Three orthogonal axis indicator bars extending along `+X`, `+Y`, and `+Z` (UV U encodes axis 0/0.5/1).
+	pub fun Axes(length: F64) -> Mesh3d {
+		let len = math.Max(length, 0.05)
+		let t = math.Max(len * 0.02, 0.005)
+		var pos: List[F32] = List[F32].WithCapacity(3 * 24 * 3)
+		var norm: List[F32] = List[F32].WithCapacity(3 * 24 * 3)
+		var uv: List[F32] = List[F32].WithCapacity(3 * 24 * 2)
+		var idx: List[U32] = List[U32].WithCapacity(3 * 36)
+
+		let unit = Mesh3d.Box(1.0, 1.0, 1.0)
+		var axis: I64 = 0
+		for axis < 3 {
+			let base = (pos.Len() / 3) as U32
+			let sx = if axis == 0 { len } else { t }
+			let sy = if axis == 1 { len } else { t }
+			let sz = if axis == 2 { len } else { t }
+			let ox = if axis == 0 { len * 0.5 } else { 0.0 }
+			let oy = if axis == 1 { len * 0.5 } else { 0.0 }
+			let oz = if axis == 2 { len * 0.5 } else { 0.0 }
+			let uTag = axis as F64 * 0.5
+			var v: I64 = 0
+			for v < unit.VertexCount() {
+				let vb = v * 3
+				PushVert(
+					var pos,
+					var norm,
+					var uv,
+					unit.positions[vb] as F64 * sx + ox,
+					unit.positions[vb + 1] as F64 * sy + oy,
+					unit.positions[vb + 2] as F64 * sz + oz,
+					unit.normals[vb] as F64,
+					unit.normals[vb + 1] as F64,
+					unit.normals[vb + 2] as F64,
+					uTag,
+					0.5
+				)
+				v += 1
+			}
+			var ii: I64 = 0
+			for ii < unit.indices.Len() {
+				idx.Push(base + unit.indices[ii])
+				ii += 1
+			}
+			axis += 1
+		}
+		FinalizeMesh("Axes", pos, norm, uv, idx)
+	}
+}

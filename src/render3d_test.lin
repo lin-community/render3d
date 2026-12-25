@@ -1,0 +1,540 @@
+//! Layer 1 unit tests for `Scene3d`, `Transform3d`, procedural meshes, `Texture3d`,
+//! `Camera3d`, `OrbitControls`, `FromGltfScene`, `ApplySkinningInto`, `RenderList`, and `LWG3`.
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import draw2d
+import gltf
+import image
+import std.testing
+import vecmath
+
+fun MakeMat4ListF32(m: vecmath.Mat4) -> List[F32] {
+	var out: List[F32] = List[F32].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		out.Push(m.m[i] as F32)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestSceneHierarchyAndGeneration(t: ^testing.Test) {
+	var scene = Scene3d.New()
+	let root = match scene.AddNode("root", NodeId.Invalid()) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("AddNode root: " + e.ToString())
+			return
+		}
+	}
+	let child = match scene.AddNode("child", root) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("AddNode child: " + e.ToString())
+			return
+		}
+	}
+	_ = scene.SetTransform(root, Transform3d.FromPosition(vecmath.Vec3.New(2.0, 3.0, 4.0)))
+	_ = scene.SetTransform(child, Transform3d.FromPosition(vecmath.Vec3.New(1.0, -1.0, 0.5)))
+	scene.UpdateTransforms()
+	match scene.WorldMatrix(child) {
+		.Some(wm) => {
+			t.Assert(math.Abs(wm.m[12] - 3.0) < 1e-6)
+			t.Assert(math.Abs(wm.m[13] - 2.0) < 1e-6)
+			t.Assert(math.Abs(wm.m[14] - 4.5) < 1e-6)
+		}
+		.None => t.Fail("child worldMatrix missing")
+	}
+
+	// Removing child invalidates its old generation handle even after slot reuse
+	match scene.RemoveNode(child) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("RemoveNode failed: " + e.ToString())
+	}
+	t.Assert(scene.WorldMatrix(child) == .None)
+	let reused = match scene.AddNode("reused", root) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("AddNode reused: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!reused.Equals(child))
+	t.Assert(scene.WorldMatrix(child) == .None)
+	t.Assert(scene.WorldMatrix(reused) != .None)
+}
+
+@Test
+fun TestSceneSetParentCycleDetection(t: ^testing.Test) {
+	var scene = Scene3d.New()
+	let a = match scene.AddNode("a", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add a")
+			return
+		}
+	}
+	let b = match scene.AddNode("b", a) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add b")
+			return
+		}
+	}
+	let c = match scene.AddNode("c", b) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add c")
+			return
+		}
+	}
+
+	// Self-loop
+	match scene.SetParent(a, a) {
+		.Ok(_) => t.Fail("expected self-cycle error")
+		.Err(e) => t.Assert(e.kind == .CycleDetected)
+	}
+	// 3-node loop a -> b -> c -> a
+	match scene.SetParent(a, c) {
+		.Ok(_) => t.Fail("expected 3-node cycle error")
+		.Err(e) => t.Assert(e.kind == .CycleDetected)
+	}
+}
+
+@Test
+fun TestProceduralGeometries(t: ^testing.Test) {
+	let meshes: List[Mesh3d] = [
+		Mesh3d.Box(2.0, 4.0, 6.0),
+		Mesh3d.Sphere(1.5, 12, 8),
+		Mesh3d.Plane(10.0, 8.0, 4, 4),
+		Mesh3d.Cylinder(0.5, 1.0, 2.0, 12),
+		Mesh3d.Torus(1.0, 0.25, 8, 12),
+		Mesh3d.Grid(6.0, 6),
+		Mesh3d.Axes(2.0)
+	]
+	var mi: I64 = 0
+	for mi < meshes.Len() {
+		let m = meshes[mi]
+		let vCount = m.VertexCount()
+		t.Assert(vCount > 0)
+		t.Assert(m.TriangleCount() > 0)
+		t.Assert(m.indices.Len() % 3 == 0)
+		t.Assert(m.normals.Len() == vCount * 3)
+		t.Assert(m.uvs.Len() == vCount * 2)
+		var ii: I64 = 0
+		for ii < m.indices.Len() {
+			t.Assert(m.indices[ii] as I64 < vCount)
+			ii += 1
+		}
+		mi += 1
+	}
+	// Verify Box bounds and outward normal on +Z face
+	let boxMesh = meshes[0]
+	t.Assert(math.Abs(boxMesh.bounds.min.x + 1.0) < 1e-5)
+	t.Assert(math.Abs(boxMesh.bounds.max.y - 2.0) < 1e-5)
+	t.Assert(math.Abs(boxMesh.bounds.max.z - 3.0) < 1e-5)
+	t.Assert(boxMesh.normals[2] > 0.99f32)
+}
+
+@Test
+fun TestTextureFromImageByteOrder(t: ^testing.Test) {
+	let limits = Render3dLimits.Default()
+	var img = image.Image.New(2, 1)
+	img.SetPixel(0, 0, image.Color.Rgba(0x11u8, 0x22u8, 0x33u8, 0x44u8))
+	img.SetPixel(1, 0, image.Color.Rgba(0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8))
+	let tex = match Texture3d.FromImage(img, limits) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("FromImage: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(tex.width, 2)
+	t.Equal(tex.height, 1)
+	t.Equal(tex.pixels[0], 0x11223344u32)
+	t.Equal(tex.pixels[1], 0xAABBCCFFu32)
+	t.Equal(draw2d.RgbaToR(tex.pixels[0]), 0x11u8)
+	t.Equal(draw2d.RgbaToG(tex.pixels[0]), 0x22u8)
+	t.Equal(draw2d.RgbaToB(tex.pixels[0]), 0x33u8)
+	t.Equal(draw2d.RgbaToA(tex.pixels[0]), 0x44u8)
+}
+
+@Test
+fun TestCameraProjectionsAndOrbitControls(t: ^testing.Test) {
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 0.0, 5.0)
+		target: vecmath.Vec3.Zero()
+		up: vecmath.Vec3.UnitY()
+		projection: .Perspective{
+			fovYRad: 1.0
+			aspect: 1.0
+			zNear: 1.0
+			zFar: 10.0
+		}
+	}
+	let pZO = cam.ProjectionMatrixZO()
+	let pGL = cam.ProjectionMatrixGL()
+	let nearZ_ZO = pZO.TransformPoint3(vecmath.Vec3.New(0.0, 0.0, -1.0)).z
+	let farZ_ZO = pZO.TransformPoint3(vecmath.Vec3.New(0.0, 0.0, -10.0)).z
+	let nearZ_GL = pGL.TransformPoint3(vecmath.Vec3.New(0.0, 0.0, -1.0)).z
+	let farZ_GL = pGL.TransformPoint3(vecmath.Vec3.New(0.0, 0.0, -10.0)).z
+	t.Assert(math.Abs(nearZ_ZO - 0.0) < 1e-6)
+	t.Assert(math.Abs(farZ_ZO - 1.0) < 1e-6)
+	t.Assert(math.Abs(nearZ_GL + 1.0) < 1e-6)
+	t.Assert(math.Abs(farZ_GL - 1.0) < 1e-6)
+
+	let ray = cam.ScreenRay(0.0, 0.0)
+	t.Assert(ray.dir.z < -0.99)
+
+	// OrbitControls polar clamping and damping convergence
+	var ctrl = OrbitControls.New(vecmath.Vec3.Zero(), 5.0)
+	var cam2 = cam
+	ctrl.OnRotate(100.0, 5000.0)
+	var step: I64 = 0
+	for step < 30 {
+		ctrl.Update(0.016, var cam2)
+		step += 1
+	}
+	t.Assert(ctrl.polar >= ctrl.minPolar && ctrl.polar <= ctrl.maxPolar)
+	t.Assert(cam2.eye.Sub(vecmath.Vec3.Zero()).Len() > 0.4)
+}
+
+fun PadTo4(var buf: List[U8], fill: U8) {
+	for buf.Len() % 4 != 0 {
+		buf.Push(fill)
+	}
+}
+
+@Test
+fun TestFromGltfSceneAndSkinning(t: ^testing.Test) {
+	var rawImg = image.Image.New(1, 1)
+	rawImg.SetPixel(0, 0, image.Color.Rgba(0x20u8, 0x80u8, 0xE0u8, 0xFFu8))
+	let pngBytes = match image.EncodePng(rawImg) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodePng: " + e)
+			return
+		}
+	}
+	var bin: List[U8] = []
+	let offPos = bin.Len()
+	let posVals: List[F32] = [
+		1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+	]
+	var i: I64 = 0
+	for i < posVals.Len() {
+		PushF32LE(var bin, posVals[i])
+		i += 1
+	}
+	let offNorm = bin.Len()
+	let normVals: List[F32] = [
+		0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32
+	]
+	i = 0
+	for i < normVals.Len() {
+		PushF32LE(var bin, normVals[i])
+		i += 1
+	}
+	let offUv = bin.Len()
+	let uvVals: List[F32] = [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32]
+	i = 0
+	for i < uvVals.Len() {
+		PushF32LE(var bin, uvVals[i])
+		i += 1
+	}
+	let offIdx = bin.Len()
+	PushU16LE(var bin, 0u16)
+	PushU16LE(var bin, 1u16)
+	PushU16LE(var bin, 2u16)
+	PadTo4(var bin, 0u8)
+	let offJoints = bin.Len()
+	let jBytes: List[U8] = [0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	bin.AppendSlice(jBytes.AsSlice())
+	let offWeights = bin.Len()
+	let wVals: List[F32] = [
+		0.5f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+		0.0f32
+	]
+	i = 0
+	for i < wVals.Len() {
+		PushF32LE(var bin, wVals[i])
+		i += 1
+	}
+	let offIbm = bin.Len()
+	let idM = MakeMat4ListF32(vecmath.Mat4.Identity())
+	var m: I64 = 0
+	for m < 2 {
+		i = 0
+		for i < 16 {
+			PushF32LE(var bin, idM[i])
+			i += 1
+		}
+		m += 1
+	}
+	let offTimes = bin.Len()
+	PushF32LE(var bin, 0.0f32)
+	PushF32LE(var bin, 1.0f32)
+	let offTrans = bin.Len()
+	let tVals: List[F32] = [0.0f32, 0.0f32, 0.0f32, 4.0f32, 0.0f32, 0.0f32]
+	i = 0
+	for i < tVals.Len() {
+		PushF32LE(var bin, tVals[i])
+		i += 1
+	}
+	let offPng = bin.Len()
+	bin.AppendSlice(pngBytes.AsSlice())
+	PadTo4(var bin, 0u8)
+
+	let jsonStr = #"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],"# +
+		#""nodes":[{"name":"meshNode","mesh":0,"skin":0},{"name":"j0","children":[2]},{"name":"j1"}],"# +
+		#""meshes":[{"name":"tri","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"JOINTS_0":4,"WEIGHTS_0":5},"indices":3,"material":0}]}],"# +
+		#""materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.2,"roughnessFactor":0.5}}],"# +
+		#""textures":[{"source":0}],"# + #""images":[{"bufferView":9,"mimeType":"image/png"}],"# +
+		#""skins":[{"skeleton":1,"joints":[1,2],"inverseBindMatrices":6}],"# +
+		#""animations":[{"name":"move","samplers":[{"input":7,"output":8,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":2,"path":"translation"}}]}],"# +
+		#""buffers":[{"byteLength":"# + bin.Len().ToString() + "}]," + #""bufferViews":["# +
+		#"{"buffer":0,"byteOffset":"# + offPos.ToString() + #","byteLength":36},"# +
+		#"{"buffer":0,"byteOffset":"# + offNorm.ToString() + #","byteLength":36},"# +
+		#"{"buffer":0,"byteOffset":"# + offUv.ToString() + #","byteLength":24},"# +
+		#"{"buffer":0,"byteOffset":"# + offIdx.ToString() + #","byteLength":6},"# +
+		#"{"buffer":0,"byteOffset":"# + offJoints.ToString() + #","byteLength":12},"# +
+		#"{"buffer":0,"byteOffset":"# + offWeights.ToString() + #","byteLength":48},"# +
+		#"{"buffer":0,"byteOffset":"# + offIbm.ToString() + #","byteLength":128},"# +
+		#"{"buffer":0,"byteOffset":"# + offTimes.ToString() + #","byteLength":8},"# +
+		#"{"buffer":0,"byteOffset":"# + offTrans.ToString() + #","byteLength":24},"# +
+		#"{"buffer":0,"byteOffset":"# + offPng.ToString() + #","byteLength":"# +
+		pngBytes.Len().ToString() + "}]," + #""accessors":["# +
+		#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},"# +
+		#"{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},"# +
+		#"{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"},"# +
+		#"{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"},"# +
+		#"{"bufferView":4,"componentType":5121,"count":3,"type":"VEC4"},"# +
+		#"{"bufferView":5,"componentType":5126,"count":3,"type":"VEC4"},"# +
+		#"{"bufferView":6,"componentType":5126,"count":2,"type":"MAT4"},"# +
+		#"{"bufferView":7,"componentType":5126,"count":2,"type":"SCALAR"},"# +
+		#"{"bufferView":8,"componentType":5126,"count":2,"type":"VEC3"}]}"#
+
+	var jsonBytes: List[U8] = []
+	jsonBytes.AppendSlice(jsonStr.Bytes())
+	PadTo4(var jsonBytes, 0x20u8)
+
+	var glb: List[U8] = []
+	let totalLen = 12 + 8 + jsonBytes.Len() + 8 + bin.Len()
+	PushU32LE(var glb, 0x46546C67u32)
+	PushU32LE(var glb, 2u32)
+	PushU32LE(var glb, totalLen as U32)
+	PushU32LE(var glb, jsonBytes.Len() as U32)
+	PushU32LE(var glb, 0x4E4F534Au32)
+	glb.AppendSlice(jsonBytes.AsSlice())
+	PushU32LE(var glb, bin.Len() as U32)
+	PushU32LE(var glb, 0x004E4942u32)
+	glb.AppendSlice(bin.AsSlice())
+
+	let asset = match gltf.LoadGlb(glb, gltf.Limits.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("LoadGlb: " + e.ToString())
+			return
+		}
+	}
+	let scene = match FromGltfScene(asset, -1, Render3dLimits.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("FromGltfScene: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(scene.meshes.Len(), 1)
+	t.Equal(scene.textures.Len(), 1)
+	t.Equal(scene.textures[0].pixels[0], 0x2080E0FFu32)
+	t.Equal(scene.meshes[0].joints.Len(), 12)
+	t.Equal(scene.meshes[0].weights.Len(), 12)
+
+	var jointMats: List[F32] = []
+	match gltf.SampleSkinMatrices(asset, 0, 0, 0.5, var jointMats) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("SampleSkinMatrices: " + e.ToString())
+			return
+		}
+	}
+	var dstPos: List[F32] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+	var dstNorm: List[F32] = [
+		0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+	]
+	match ApplySkinningInto(
+		scene.meshes[0].positions.AsSlice(),
+		scene.meshes[0].normals.AsSlice(),
+		scene.meshes[0].joints.AsSlice(),
+		scene.meshes[0].weights.AsSlice(),
+		jointMats.AsSlice(),
+		var dstPos,
+		var dstNorm
+	) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ApplySkinningInto: " + e.ToString())
+			return
+		}
+	}
+	// Joint 1 translated to +2 at t=0.5s; 0.5*1 + 0.5*(1+2) = 2.0
+	t.Assert(math.Abs(dstPos[0] as F64 - 2.0) < 1e-4)
+	// Vertex 2 has zero weights sum -> preserved unchanged
+	t.Assert(math.Abs(dstPos[6] as F64 - 0.0) < 1e-5)
+}
+
+@Test
+fun TestRenderListSortingAndUniformPacking(t: ^testing.Test) {
+	var scene = Scene3d.New()
+	let boxIdx = match scene.AddMesh(Mesh3d.Box(1.0, 1.0, 1.0)) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add mesh")
+			return
+		}
+	}
+	let opaqueMat = match scene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(1.0, 0.0, 0.0, 1.0))) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add mat")
+			return
+		}
+	}
+	let transMat = match scene.AddMaterial(Material3d.DefaultUnlit(vecmath.Vec4.New(0.0, 1.0, 0.0, 0.5))) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add mat")
+			return
+		}
+	}
+	_ = scene.AddLight(Light3d.Directional{
+		direction: vecmath.Vec3.New(-1.0, -1.0, -1.0)
+		color: vecmath.Vec3.One()
+		intensity: 1.0f32
+		castShadow: true
+	})
+	let nNear = match scene.AddNode("near", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add n")
+			return
+		}
+	}
+	let nFar = match scene.AddNode("far", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add n")
+			return
+		}
+	}
+	let nOp = match scene.AddNode("op", NodeId.Invalid()) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("add n")
+			return
+		}
+	}
+	_ = scene.SetTransform(nNear, Transform3d.FromPosition(vecmath.Vec3.New(0.0, 0.0, 0.0)))
+	_ = scene.SetTransform(nFar, Transform3d.FromPosition(vecmath.Vec3.New(0.0, 0.0, -5.0)))
+	_ = scene.SetTransform(nOp, Transform3d.FromPosition(vecmath.Vec3.New(1.0, 0.0, -2.0)))
+	_ = scene.AttachMesh(nNear, boxIdx, transMat)
+	_ = scene.AttachMesh(nFar, boxIdx, transMat)
+	_ = scene.AttachMesh(nOp, boxIdx, opaqueMat)
+
+	let cam = Camera3d{
+		eye: vecmath.Vec3.New(0.0, 0.0, 5.0)
+		target: vecmath.Vec3.Zero()
+		up: vecmath.Vec3.UnitY()
+	}
+	var list = RenderList.New()
+	scene.CollectRenderList(cam, true, var list)
+	t.Equal(list.opaque.Len(), 1)
+	t.Equal(list.transparent.Len(), 2)
+	// Transparent list sorted back-to-front (far before near)
+	t.Assert(list.transparent[0].distanceSq > list.transparent[1].distanceSq)
+
+	var frameU: List[F32] = []
+	match list.PackFrameUniformsInto(scene, true, var frameU) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("PackFrameUniformsInto: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(frameU.Len(), 64 + 16)
+	t.Assert(frameU.Len() * 4 % 16 == 0)
+	t.Equal(frameU[35], 1.0f32)
+
+	var objU: List[F32] = List[F32].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		objU.Push(0.0f32)
+		i += 1
+	}
+	t.Assert(RenderList.PackObjectUniformInto(list.opaque[0], var objU, 0))
+	t.Assert(math.Abs(objU[12] as F64 - 1.0) < 1e-5)
+}
+
+@Test
+fun TestLwg3WireAllOpcodesRoundTrip(t: ^testing.Test) {
+	var scene = Scene3d.New()
+	_ = scene.AddLight(Light3d.Directional{
+		direction: vecmath.Vec3.New(0.0, -1.0, 0.0)
+		color: vecmath.Vec3.One()
+		intensity: 2.0f32
+		castShadow: true
+	})
+	_ = scene.AddLight(Light3d.Point{
+		position: vecmath.Vec3.New(1.0, 2.0, 3.0)
+		color: vecmath.Vec3.UnitX()
+		intensity: 1.5f32
+		range: 10.0f32
+	})
+	_ = scene.AddLight(Light3d.Hemisphere{
+		skyColor: vecmath.Vec3.One()
+		groundColor: vecmath.Vec3.Zero()
+		intensity: 0.5f32
+	})
+
+	var w = match Lwg3Writer.New(LWG3_FLAG_CLEAR_COLOR | LWG3_FLAG_CLEAR_DEPTH, 65_536) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("Lwg3Writer.New: " + e.ToString())
+			return
+		}
+	}
+	let dummyData: List[U8] = [1u8, 2u8, 3u8, 4u8]
+	let rgbaData: List[U8] = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]
+	_ = w.CreateBuffer(1u32, 3u32, dummyData.AsSlice())
+	_ = w.WriteBuffer(1u32, 0u32, dummyData.AsSlice())
+	_ = w.CreateTextureRgba8(2u32, 2u32, 1u32, 3u32, rgbaData.AsSlice())
+	_ = w.BeginPass(0.06f32, 0.09f32, 0.16f32, 1.0f32, 1.0f32, 0u32, 0u32, 320u32, 180u32)
+	_ = w.SetFrameUniforms(vecmath.Mat4.Identity(), scene, vecmath.Vec3.New(0.0, 2.0, 5.0))
+	_ = w.BindMaterial(Material3d.DefaultPbrLite(vecmath.Vec4.One(), 0.8f32, 0.2f32))
+	_ = w.DrawIndexed(1u32, 2u32, 36u32, vecmath.Mat4.Identity(), vecmath.Mat3.Identity())
+	_ = w.EndPass()
+	_ = w.DestroyTexture(2u32)
+	_ = w.DestroyBuffer(1u32)
+
+	let bytes = w.Finish()
+	let ops = match ValidateLwg3Stream(bytes.AsSlice(), 65_536) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("ValidateLwg3Stream: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ops.Len(), 10)
+	t.Equal(ops[0], LWG3_OP_CREATE_BUFFER)
+	t.Equal(ops[1], LWG3_OP_WRITE_BUFFER)
+	t.Equal(ops[2], LWG3_OP_CREATE_TEXTURE_RGBA8)
+	t.Equal(ops[3], LWG3_OP_BEGIN_PASS)
+	t.Equal(ops[4], LWG3_OP_SET_FRAME_UNIFORMS)
+	t.Equal(ops[5], LWG3_OP_BIND_MATERIAL)
+	t.Equal(ops[6], LWG3_OP_DRAW_INDEXED)
+	t.Equal(ops[7], LWG3_OP_END_PASS)
+	t.Equal(ops[8], LWG3_OP_DESTROY_TEXTURE)
+	t.Equal(ops[9], LWG3_OP_DESTROY_BUFFER)
+}

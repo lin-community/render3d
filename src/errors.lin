@@ -1,0 +1,115 @@
+//! Structured error types and pre-allocation safety budgets for `render3d`.
+
+/// Error categories returned by fallible `render3d` operations.
+pub enum Render3dErrorKind {
+	InvalidArgument
+	OutOfBounds
+	LimitExceeded
+	InvalidGeometry
+	TextureDecode
+	SkinningError
+	CycleDetected
+}
+
+/// Returns a stable symbolic name for `kind`.
+pub fun Render3dErrorKindName(kind: Render3dErrorKind) -> String {
+	match kind {
+		.InvalidArgument => "InvalidArgument"
+		.OutOfBounds => "OutOfBounds"
+		.LimitExceeded => "LimitExceeded"
+		.InvalidGeometry => "InvalidGeometry"
+		.TextureDecode => "TextureDecode"
+		.SkinningError => "SkinningError"
+		.CycleDetected => "CycleDetected"
+	}
+}
+
+/// Structured error value carrying a category `kind` and human-readable `message`.
+pub struct Render3dError {
+	pub kind: Render3dErrorKind
+	pub message: String
+}
+
+def Render3dError {
+	@NoGC
+	pub fun New(kind: Render3dErrorKind, message: String) -> Render3dError {
+		Render3dError{ kind: kind; message: message }
+	}
+}
+
+def Render3dError: ToString {
+	pub fun ToString(self) -> String {
+		Render3dErrorKindName(self.kind) + ": " + self.message
+	}
+}
+
+/// Pre-allocation safety limits enforced across scene construction, glTF import,
+/// software rasterization, and `LWG3` command encoding.
+pub struct Render3dLimits {
+	pub maxNodes: I64 = 16_384
+	pub maxDepth: I64 = 128
+	pub maxMeshes: I64 = 4_096
+	pub maxMaterials: I64 = 4_096
+	pub maxTextures: I64 = 1_024
+	pub maxVerticesPerMesh: I64 = 500_000
+	pub maxIndicesPerMesh: I64 = 1_500_000
+	pub maxLights: I64 = 16
+	pub maxTextureDim: I64 = 4_096
+	pub maxRenderDim: I64 = 4_096
+	pub maxDrawCalls: I64 = 32_768
+	pub maxShadowMapSize: I64 = 2_048
+	pub maxJointsPerSkin: I64 = 256
+	pub maxCommandBytes: I64 = 16_777_216
+}
+
+def Render3dLimits {
+	pub fun Default() -> Render3dLimits {
+		Render3dLimits{}
+	}
+
+	pub fun Validate(self) -> Unit ! Render3dError {
+		if self.maxNodes <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxNodes must be > 0"))
+		}
+		if self.maxDepth <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxDepth must be > 0"))
+		}
+		if self.maxMeshes <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxMeshes must be > 0"))
+		}
+		if self.maxMaterials <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxMaterials must be > 0"))
+		}
+		if self.maxTextures <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxTextures must be > 0"))
+		}
+		if self.maxVerticesPerMesh <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxVerticesPerMesh must be > 0"))
+		}
+		if self.maxIndicesPerMesh <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxIndicesPerMesh must be > 0"))
+		}
+		if self.maxLights <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxLights must be > 0"))
+		}
+		if self.maxTextureDim <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxTextureDim must be > 0"))
+		}
+		if self.maxRenderDim <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxRenderDim must be > 0"))
+		}
+		if self.maxDrawCalls <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxDrawCalls must be > 0"))
+		}
+		if self.maxShadowMapSize <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxShadowMapSize must be > 0"))
+		}
+		if self.maxJointsPerSkin <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxJointsPerSkin must be > 0"))
+		}
+		if self.maxCommandBytes <= 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "limits: maxCommandBytes must be > 0"))
+		}
+		.Ok(.())
+	}
+}

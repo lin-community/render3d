@@ -1,0 +1,208 @@
+//! Internal BVH triangle record, slab ray-AABB test, Möller-Trumbore intersection,
+//! and closest-point-on-triangle helper.
+
+import core.math
+import vecmath
+
+struct BvhTri3d {
+	v0: vecmath.Vec3
+	e1: vecmath.Vec3
+	e2: vecmath.Vec3
+	normal: vecmath.Vec3
+	centroid: vecmath.Vec3
+	bounds: vecmath.Aabb3
+	nodeId: NodeId
+	meshIndex: I32
+	triangleIndex: I32
+}
+
+struct BvhNode3d {
+	bounds: vecmath.Aabb3
+	leftOrFirst: I32
+	right: I32
+	count: I32
+}
+
+fun EmptyPickHit() -> PickHit3d {
+	PickHit3d{
+		hit: false
+		nodeId: NodeId.Invalid()
+		meshIndex: -1
+		triangleIndex: -1
+		distance: 0.0
+		point: vecmath.Vec3.Zero()
+		normal: vecmath.Vec3.Zero()
+		baryU: 0.0
+		baryV: 0.0
+	}
+}
+
+fun AabbSurfaceArea(b: vecmath.Aabb3) -> F64 {
+	let s = b.Size()
+	let dx = math.Max(s.x, 0.0)
+	let dy = math.Max(s.y, 0.0)
+	let dz = math.Max(s.z, 0.0)
+	2.0 * (dx * dy + dy * dz + dz * dx)
+}
+
+fun RayAabbNearDist(
+	origin: vecmath.Vec3,
+	invDir: vecmath.Vec3,
+	dirIsZero: Array[Bool, 3],
+	b: vecmath.Aabb3,
+	maxDist: F64
+) -> F64 {
+	var tMin: F64 = 0.0
+	var tMax: F64 = maxDist
+
+	if dirIsZero[0] {
+		if origin.x < b.min.x || origin.x > b.max.x {
+			return -1.0
+		}
+	} else {
+		var t1 = (b.min.x - origin.x) * invDir.x
+		var t2 = (b.max.x - origin.x) * invDir.x
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+	if dirIsZero[1] {
+		if origin.y < b.min.y || origin.y > b.max.y {
+			return -1.0
+		}
+	} else {
+		var t1 = (b.min.y - origin.y) * invDir.y
+		var t2 = (b.max.y - origin.y) * invDir.y
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+	if dirIsZero[2] {
+		if origin.z < b.min.z || origin.z > b.max.z {
+			return -1.0
+		}
+	} else {
+		var t1 = (b.min.z - origin.z) * invDir.z
+		var t2 = (b.max.z - origin.z) * invDir.z
+		if t1 > t2 {
+			let tmp = t1
+			t1 = t2
+			t2 = tmp
+		}
+		if t1 > tMin {
+			tMin = t1
+		}
+		if t2 < tMax {
+			tMax = t2
+		}
+		if tMin > tMax {
+			return -1.0
+		}
+	}
+	tMin
+}
+
+fun IntersectTriMollerTrumbore(origin: vecmath.Vec3, dir: vecmath.Vec3, tri: BvhTri3d, maxDist: F64) -> ?PickHit3d {
+	let h = dir.Cross(tri.e2)
+	let a = tri.e1.Dot(h)
+	if a > -1e-12 && a < 1e-12 {
+		return .None
+	}
+	let f = 1.0 / a
+	let s = origin.Sub(tri.v0)
+	let u = f * s.Dot(h)
+	if u < 0.0 || u > 1.0 {
+		return .None
+	}
+	let q = s.Cross(tri.e1)
+	let v = f * dir.Dot(q)
+	if v < 0.0 || u + v > 1.0 {
+		return .None
+	}
+	let t = f * tri.e2.Dot(q)
+	if t < 1e-9 || t > maxDist {
+		return .None
+	}
+	let pt = origin.Add(dir.Scale(t))
+	.Some(PickHit3d{
+		hit: true
+		nodeId: tri.nodeId
+		meshIndex: tri.meshIndex
+		triangleIndex: tri.triangleIndex
+		distance: t
+		point: pt
+		normal: tri.normal
+		baryU: u
+		baryV: v
+	})
+}
+
+fun ClosestPointOnTriangle(p: vecmath.Vec3, a: vecmath.Vec3, b: vecmath.Vec3, c: vecmath.Vec3) -> vecmath.Vec3 {
+	let ab = b.Sub(a)
+	let ac = c.Sub(a)
+	let ap = p.Sub(a)
+	let d1 = ab.Dot(ap)
+	let d2 = ac.Dot(ap)
+	if d1 <= 0.0 && d2 <= 0.0 {
+		return a
+	}
+
+	let bp = p.Sub(b)
+	let d3 = ab.Dot(bp)
+	let d4 = ac.Dot(bp)
+	if d3 >= 0.0 && d4 <= d3 {
+		return b
+	}
+
+	let vc = d1 * d4 - d3 * d2
+	if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+		let v = d1 / (d1 - d3)
+		return a.Add(ab.Scale(v))
+	}
+
+	let cp = p.Sub(c)
+	let d5 = ab.Dot(cp)
+	let d6 = ac.Dot(cp)
+	if d6 >= 0.0 && d5 <= d6 {
+		return c
+	}
+
+	let vb = d5 * d2 - d1 * d6
+	if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+		let w = d2 / (d2 - d6)
+		return a.Add(ac.Scale(w))
+	}
+
+	let va = d3 * d6 - d5 * d4
+	if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+		let w = (d4 - d3) / (d4 - d3 + (d5 - d6))
+		return b.Add(c.Sub(b).Scale(w))
+	}
+
+	let denom = 1.0 / (va + vb + vc)
+	let v = vb * denom
+	let w = vc * denom
+	a.Add(ab.Scale(v)).Add(ac.Scale(w))
+}

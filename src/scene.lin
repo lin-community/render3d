@@ -1,0 +1,520 @@
+//! Flat Arena 3D scene graph with generational `NodeId` handles, cycle detection,
+//! iterative dirty-transform propagation, and frustum culling.
+
+import core.math
+import vecmath
+
+/// Scene graph node stored in `Scene3d.nodes` flat arena.
+pub struct Node3d {
+	pub name: String = ""
+	pub transform: Transform3d = Transform3d.Identity()
+	pub parent: NodeId = NodeId.Invalid()
+	pub firstChild: NodeId = NodeId.Invalid()
+	pub nextSibling: NodeId = NodeId.Invalid()
+	pub meshIndex: I32 = -1
+	pub materialIndex: I32 = -1
+	pub skinIndex: I32 = -1
+	pub visible: Bool = true
+	pub castShadow: Bool = true
+	pub receiveShadow: Bool = true
+	pub localMatrix: vecmath.Mat4 = vecmath.Mat4.Identity()
+	pub worldMatrix: vecmath.Mat4 = vecmath.Mat4.Identity()
+	pub dirty: Bool = true
+	pub alive: Bool = true
+	pub generation: U32 = 0u32
+}
+
+/// Flat Arena 3D scene containing nodes, geometry, materials, textures, lights, and fog.
+pub struct Scene3d {
+	pub nodes: List[Node3d]
+	pub meshes: List[Mesh3d]
+	pub materials: List[Material3d]
+	pub textures: List[Texture3d]
+	pub lights: List[Light3d]
+	pub fog: Fog3d = Fog3d{}
+	pub ambientColor: vecmath.Vec3 = vecmath.Vec3.New(0.15, 0.18, 0.22)
+	pub clearColor: U32 = 0x0f172affu32
+	pub limits: Render3dLimits = Render3dLimits.Default()
+	roots: List[NodeId]
+	freeList: List[I32]
+}
+
+fun TransformAabb(bounds: vecmath.Aabb3, m: vecmath.Mat4) -> vecmath.Aabb3 {
+	let lo = bounds.min
+	let hi = bounds.max
+	var minV = m.TransformPoint3(vecmath.Vec3.New(lo.x, lo.y, lo.z))
+	var maxV = minV
+	var mask: I64 = 1
+	for mask < 8 {
+		let cx = if (mask & 1) != 0 { hi.x } else { lo.x }
+		let cy = if (mask & 2) != 0 { hi.y } else { lo.y }
+		let cz = if (mask & 4) != 0 { hi.z } else { lo.z }
+		let p = m.TransformPoint3(vecmath.Vec3.New(cx, cy, cz))
+		minV = minV.Min(p)
+		maxV = maxV.Max(p)
+		mask += 1
+	}
+	vecmath.Aabb3.New(minV, maxV)
+}
+
+def Scene3d {
+	pub fun New() -> Scene3d {
+		Scene3d{
+			nodes: []
+			meshes: []
+			materials: []
+			textures: []
+			lights: []
+			roots: []
+			freeList: []
+		}
+	}
+
+	pub fun NewWithLimits(limits: Render3dLimits) -> Scene3d ! Render3dError {
+		try limits.Validate()
+		.Ok(Scene3d{
+			nodes: []
+			meshes: []
+			materials: []
+			textures: []
+			lights: []
+			limits: limits
+			roots: []
+			freeList: []
+		})
+	}
+
+	fun IsAliveNode(self, id: NodeId) -> Bool {
+		let idx = id.index as I64
+		if idx < 0 || idx >= self.nodes.Len() {
+			return false
+		}
+		let node = self.nodes[idx]
+		node.alive && node.generation == id.generation
+	}
+
+	fun DepthOf(self, id: NodeId) -> I64 ! Render3dError {
+		var depth: I64 = 1
+		var cur = id
+		for cur.IsValid() {
+			if depth > self.limits.maxDepth {
+				return .Err(Render3dError.New(.LimitExceeded, "scene: hierarchy depth exceeds maxDepth"))
+			}
+			let node = self.nodes[cur.index as I64]
+			if !node.parent.IsValid() {
+				return .Ok(depth)
+			}
+			cur = node.parent
+			depth += 1
+		}
+		.Ok(depth)
+	}
+
+	fun LiveNodeCount(self) -> I64 {
+		self.nodes.Len() - self.freeList.Len()
+	}
+
+	fun UnlinkFromParent(var self, childId: NodeId) {
+		let childIdx = childId.index as I64
+		let parentId = self.nodes[childIdx].parent
+		if !parentId.IsValid() {
+			var ri: I64 = 0
+			for ri < self.roots.Len() {
+				if self.roots[ri].Equals(childId) {
+					let last = self.roots.Len() - 1
+					if ri < last {
+						self.roots.Set(ri, self.roots[last])
+					}
+					_ = self.roots.Pop()
+					break
+				}
+				ri += 1
+			}
+			return
+		}
+		let pIdx = parentId.index as I64
+		if pIdx < 0 || pIdx >= self.nodes.Len() {
+			return
+		}
+		var prev = NodeId.Invalid()
+		var cur = self.nodes[pIdx].firstChild
+		var guard: I64 = 0
+		for cur.IsValid() && guard <= self.nodes.Len() {
+			if cur.Equals(childId) {
+				let next = self.nodes[childIdx].nextSibling
+				if prev.IsValid() {
+					var pn = self.nodes[prev.index as I64]
+					pn.nextSibling = next
+					self.nodes.Set(prev.index as I64, pn)
+				} else {
+					var parentNode = self.nodes[pIdx]
+					parentNode.firstChild = next
+					self.nodes.Set(pIdx, parentNode)
+				}
+				break
+			}
+			prev = cur
+			cur = self.nodes[cur.index as I64].nextSibling
+			guard += 1
+		}
+		var cn = self.nodes[childIdx]
+		cn.parent = NodeId.Invalid()
+		cn.nextSibling = NodeId.Invalid()
+		self.nodes.Set(childIdx, cn)
+	}
+
+	fun LinkToParent(var self, childId: NodeId, parentId: NodeId) {
+		let childIdx = childId.index as I64
+		var cn = self.nodes[childIdx]
+		cn.parent = parentId
+		if parentId.IsValid() {
+			let pIdx = parentId.index as I64
+			var pn = self.nodes[pIdx]
+			cn.nextSibling = pn.firstChild
+			pn.firstChild = childId
+			self.nodes.Set(pIdx, pn)
+		} else {
+			cn.nextSibling = NodeId.Invalid()
+			self.roots.Push(childId)
+		}
+		self.nodes.Set(childIdx, cn)
+	}
+
+	pub fun AddNode(var self, name: String, parent: NodeId) -> NodeId ! Render3dError {
+		if self.LiveNodeCount() >= self.limits.maxNodes {
+			return .Err(Render3dError.New(.LimitExceeded, "scene: node count exceeds maxNodes"))
+		}
+		if parent.IsValid() {
+			if !self.IsAliveNode(parent) {
+				return .Err(Render3dError.New(.OutOfBounds, "scene: parent NodeId is invalid"))
+			}
+			let pDepth = try self.DepthOf(parent)
+			if pDepth >= self.limits.maxDepth {
+				return .Err(Render3dError.New(.LimitExceeded, "scene: node depth exceeds maxDepth"))
+			}
+		}
+		var id = NodeId.Invalid()
+		match self.freeList.Pop() {
+			.Some(reusedIdx) => {
+				let idx = reusedIdx as I64
+				let gen = self.nodes[idx].generation + 1u32
+				let node = Node3d{
+					name: name
+					generation: gen
+					alive: true
+					dirty: true
+				}
+				self.nodes.Set(idx, node)
+				id = NodeId{ index: reusedIdx; generation: gen }
+			}
+			.None => {
+				let idx = self.nodes.Len() as I32
+				self.nodes.Push(Node3d{
+					name: name
+					generation: 0u32
+					alive: true
+					dirty: true
+				})
+				id = NodeId{ index: idx; generation: 0u32 }
+			}
+		}
+		self.LinkToParent(id, parent)
+		.Ok(id)
+	}
+
+	pub fun RemoveNode(var self, id: NodeId) -> Unit ! Render3dError {
+		if !self.IsAliveNode(id) {
+			return .Err(Render3dError.New(.OutOfBounds, "scene: NodeId is invalid or already removed"))
+		}
+		self.UnlinkFromParent(id)
+		// Iteratively detach and recycle subtree so no dangling child handles survive.
+		let stack: List[NodeId] = [id]
+		for stack.Len() > 0 {
+			match stack.Pop() {
+				.Some(curId) => {
+					if !self.IsAliveNode(curId) {
+						continue
+					}
+					let idx = curId.index as I64
+					var ch = self.nodes[idx].firstChild
+					var guard: I64 = 0
+					for ch.IsValid() && guard <= self.nodes.Len() {
+						let next = self.nodes[ch.index as I64].nextSibling
+						stack.Push(ch)
+						ch = next
+						guard += 1
+					}
+					var n = self.nodes[idx]
+					n.alive = false
+					n.parent = NodeId.Invalid()
+					n.firstChild = NodeId.Invalid()
+					n.nextSibling = NodeId.Invalid()
+					n.meshIndex = -1
+					n.materialIndex = -1
+					n.generation = n.generation + 1u32
+					self.nodes.Set(idx, n)
+					self.freeList.Push(curId.index)
+				}
+				.None => {}
+			}
+		}
+		.Ok(.())
+	}
+
+	pub fun SetParent(var self, child: NodeId, newParent: NodeId) -> Unit ! Render3dError {
+		if !self.IsAliveNode(child) {
+			return .Err(Render3dError.New(.OutOfBounds, "scene: child NodeId is invalid"))
+		}
+		if newParent.IsValid() {
+			if !self.IsAliveNode(newParent) {
+				return .Err(Render3dError.New(.OutOfBounds, "scene: newParent NodeId is invalid"))
+			}
+			// Cycle check: walk up from newParent to root
+			var cur = newParent
+			var steps: I64 = 0
+			for cur.IsValid() {
+				if cur.Equals(child) {
+					return .Err(Render3dError.New(.CycleDetected, "scene: SetParent would introduce a cycle"))
+				}
+				steps += 1
+				if steps > self.limits.maxDepth {
+					return .Err(Render3dError.New(.LimitExceeded, "scene: parent chain exceeds maxDepth"))
+				}
+				cur = self.nodes[cur.index as I64].parent
+			}
+		}
+		self.UnlinkFromParent(child)
+		self.LinkToParent(child, newParent)
+		self.MarkDirty(child)
+		.Ok(.())
+	}
+
+	pub fun SetTransform(var self, id: NodeId, transform: Transform3d) -> Unit ! Render3dError {
+		if !self.IsAliveNode(id) {
+			return .Err(Render3dError.New(.OutOfBounds, "scene: NodeId is invalid"))
+		}
+		let idx = id.index as I64
+		var n = self.nodes[idx]
+		n.transform = transform
+		n.localMatrix = transform.ToMat4()
+		n.dirty = true
+		self.nodes.Set(idx, n)
+		self.MarkDirty(id)
+		.Ok(.())
+	}
+
+	pub fun AttachMesh(var self, id: NodeId, meshIndex: I32, materialIndex: I32) -> Unit ! Render3dError {
+		if !self.IsAliveNode(id) {
+			return .Err(Render3dError.New(.OutOfBounds, "scene: NodeId is invalid"))
+		}
+		if meshIndex >= 0 && meshIndex as I64 >= self.meshes.Len() {
+			return .Err(Render3dError.New(.OutOfBounds, "scene: meshIndex out of range"))
+		}
+		if materialIndex >= 0 && materialIndex as I64 >= self.materials.Len() {
+			return .Err(Render3dError.New(.OutOfBounds, "scene: materialIndex out of range"))
+		}
+		let idx = id.index as I64
+		var n = self.nodes[idx]
+		n.meshIndex = meshIndex
+		n.materialIndex = materialIndex
+		self.nodes.Set(idx, n)
+		.Ok(.())
+	}
+
+	pub fun AddMesh(var self, mesh: Mesh3d) -> I32 ! Render3dError {
+		if self.meshes.Len() >= self.limits.maxMeshes {
+			return .Err(Render3dError.New(.LimitExceeded, "scene: mesh count exceeds maxMeshes"))
+		}
+		let idx = self.meshes.Len() as I32
+		self.meshes.Push(mesh)
+		.Ok(idx)
+	}
+
+	pub fun AddMaterial(var self, material: Material3d) -> I32 ! Render3dError {
+		if self.materials.Len() >= self.limits.maxMaterials {
+			return .Err(Render3dError.New(.LimitExceeded, "scene: material count exceeds maxMaterials"))
+		}
+		let idx = self.materials.Len() as I32
+		self.materials.Push(material)
+		.Ok(idx)
+	}
+
+	pub fun AddTexture(var self, texture: Texture3d) -> I32 ! Render3dError {
+		if self.textures.Len() >= self.limits.maxTextures {
+			return .Err(Render3dError.New(.LimitExceeded, "scene: texture count exceeds maxTextures"))
+		}
+		let idx = self.textures.Len() as I32
+		self.textures.Push(texture)
+		.Ok(idx)
+	}
+
+	pub fun AddLight(var self, light: Light3d) -> I32 ! Render3dError {
+		if self.lights.Len() >= self.limits.maxLights {
+			return .Err(Render3dError.New(.LimitExceeded, "scene: light count exceeds maxLights"))
+		}
+		let idx = self.lights.Len() as I32
+		self.lights.Push(light)
+		.Ok(idx)
+	}
+
+	pub fun MarkDirty(var self, id: NodeId) {
+		if !self.IsAliveNode(id) {
+			return
+		}
+		let stack: List[I32] = [id.index]
+		var steps: I64 = 0
+		let maxSteps = self.nodes.Len() + 1
+		for stack.Len() > 0 && steps < maxSteps {
+			match stack.Pop() {
+				.Some(curIdx) => {
+					steps += 1
+					let idx = curIdx as I64
+					var n = self.nodes[idx]
+					n.dirty = true
+					self.nodes.Set(idx, n)
+					var ch = n.firstChild
+					var guard: I64 = 0
+					for ch.IsValid() && guard < maxSteps {
+						stack.Push(ch.index)
+						ch = self.nodes[ch.index as I64].nextSibling
+						guard += 1
+					}
+				}
+				.None => {}
+			}
+		}
+	}
+
+	/// Propagates dirty local transforms to `worldMatrix` iteratively (zero recursion).
+	pub fun UpdateTransforms(var self) {
+		let stackIdx: List[I32] = List[I32].WithCapacity(64)
+		let stackDirty: List[Bool] = List[Bool].WithCapacity(64)
+		var ri: I64 = 0
+		for ri < self.roots.Len() {
+			let rid = self.roots[ri]
+			if self.IsAliveNode(rid) {
+				stackIdx.Push(rid.index)
+				stackDirty.Push(false)
+			}
+			ri += 1
+		}
+		var steps: I64 = 0
+		let maxSteps = self.nodes.Len() * 2 + 16
+		for stackIdx.Len() > 0 && steps < maxSteps {
+			let top = stackIdx.Len() - 1
+			let idx = stackIdx[top] as I64
+			let parentDirty = stackDirty[top]
+			_ = stackIdx.Pop()
+			_ = stackDirty.Pop()
+			steps += 1
+
+			var n = self.nodes[idx]
+			if !n.alive {
+				continue
+			}
+			let needUpdate = n.dirty || parentDirty
+			if needUpdate {
+				n.localMatrix = n.transform.ToMat4()
+				if n.parent.IsValid() {
+					let pIdx = n.parent.index as I64
+					n.worldMatrix = self.nodes[pIdx].worldMatrix.Mul(n.localMatrix)
+				} else {
+					n.worldMatrix = n.localMatrix
+				}
+				n.dirty = false
+				self.nodes.Set(idx, n)
+			}
+			var ch = n.firstChild
+			var guard: I64 = 0
+			for ch.IsValid() && guard < maxSteps {
+				stackIdx.Push(ch.index)
+				stackDirty.Push(needUpdate)
+				ch = self.nodes[ch.index as I64].nextSibling
+				guard += 1
+			}
+		}
+	}
+
+	pub fun WorldMatrix(self, id: NodeId) -> ?vecmath.Mat4 {
+		if !self.IsAliveNode(id) {
+			return .None
+		}
+		.Some(self.nodes[id.index as I64].worldMatrix)
+	}
+
+	/// Collects frustum-culled, sorted opaque and transparent draw calls into `out`.
+	pub fun CollectRenderList(var self, camera: Camera3d, useZeroToOneDepth: Bool, var out: RenderList) {
+		self.UpdateTransforms()
+		out.Clear()
+		out.viewProjZO = camera.ViewProjMatrixZO()
+		out.viewProjGL = camera.ViewProjMatrixGL()
+		out.cameraPos = camera.eye
+
+		let frustum = if useZeroToOneDepth {
+			vecmath.Frustum3.FromViewProjZO(out.viewProjZO)
+		} else {
+			vecmath.Frustum3.FromViewProj(out.viewProjGL)
+		}
+
+		let nCount = self.nodes.Len()
+		var i: I64 = 0
+		for i < nCount {
+			let n = self.nodes[i]
+			if !n.alive || !n.visible || n.meshIndex < 0 {
+				i += 1
+				continue
+			}
+			let mIdx = n.meshIndex as I64
+			if mIdx >= self.meshes.Len() {
+				i += 1
+				continue
+			}
+			if out.TotalDrawCalls() >= self.limits.maxDrawCalls {
+				break
+			}
+			let mesh = self.meshes[mIdx]
+			let worldBounds = TransformAabb(mesh.bounds, n.worldMatrix)
+			if !frustum.IntersectsAabb(worldBounds) {
+				out.culledCount += 1
+				i += 1
+				continue
+			}
+			var matKind: U8 = 0u8
+			var transparent = false
+			var doubleSided = false
+			if n.materialIndex >= 0 && n.materialIndex as I64 < self.materials.Len() {
+				let mat = self.materials[n.materialIndex as I64]
+				matKind = mat.KindTag()
+				transparent = mat.IsTransparent()
+				doubleSided = mat.IsDoubleSided()
+			}
+			let center = worldBounds.Center()
+			let distSq = center.Sub(camera.eye).LenSq() as F32
+			let normalMat = match n.worldMatrix.NormalMatrix() {
+				.Some(nm) => nm
+				.None => vecmath.Mat3.Identity()
+			}
+			let call = DrawCall3d{
+				nodeId: NodeId{ index: i as I32; generation: n.generation }
+				meshIndex: n.meshIndex
+				materialIndex: n.materialIndex
+				modelMatrix: n.worldMatrix
+				normalMatrix: normalMat
+				distanceSq: distSq
+				sortKey: MakeSortKey(matKind, n.materialIndex, distSq)
+				transparent: transparent
+				doubleSided: doubleSided
+				castShadow: n.castShadow
+				receiveShadow: n.receiveShadow
+			}
+			if transparent {
+				out.transparent.Push(call)
+			} else {
+				out.opaque.Push(call)
+			}
+			i += 1
+		}
+		SortOpaqueCalls(var out.opaque)
+		SortTransparentCalls(var out.transparent)
+	}
+}

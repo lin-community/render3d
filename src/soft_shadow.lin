@@ -1,0 +1,160 @@
+//! Directional shadow-map frustum setup and depth-only triangle rasterizer for `SoftRenderer3d`.
+
+import core.math
+import vecmath
+
+fun ValidateSoftConfig(config: SoftRenderConfig, limits: Render3dLimits) -> Unit ! Render3dError {
+	if config.width <= 0 || config.height <= 0 {
+		return .Err(Render3dError.New(.InvalidArgument, "soft_raster: width and height must be > 0"))
+	}
+	if config.width > limits.maxRenderDim || config.height > limits.maxRenderDim {
+		return .Err(Render3dError.New(.LimitExceeded, "soft_raster: render dimensions exceed maxRenderDim"))
+	}
+	if config.enableShadows {
+		if config.shadowMapSize <= 0 || config.shadowMapSize > limits.maxShadowMapSize {
+			return .Err(Render3dError.New(.LimitExceeded, "soft_raster: shadowMapSize out of limits"))
+		}
+	}
+	if config.maxTrianglesPerFrame <= 0 {
+		return .Err(Render3dError.New(.InvalidArgument, "soft_raster: maxTrianglesPerFrame must be > 0"))
+	}
+	.Ok(.())
+}
+
+fun FindShadowLight(scene: Scene3d) -> ?vecmath.Vec3 {
+	var i: I64 = 0
+	for i < scene.lights.Len() {
+		match scene.lights[i] {
+			.Directional{ direction: d; castShadow: cs } => {
+				if cs && d.LenSq() > 1e-12 {
+					return .Some(d.Normalize())
+				}
+			}
+			.Point{} => {}
+			.Hemisphere{} => {}
+		}
+		i += 1
+	}
+	.None
+}
+
+fun BuildShadowViewProj(lightDir: vecmath.Vec3, scene: Scene3d) -> vecmath.Mat4 {
+	var hasBounds = false
+	var minV = vecmath.Vec3.Zero()
+	var maxV = vecmath.Vec3.Zero()
+	var i: I64 = 0
+	for i < scene.nodes.Len() {
+		let n = scene.nodes[i]
+		if !n.alive || !n.visible || n.meshIndex < 0 {
+			i += 1
+			continue
+		}
+		let mIdx = n.meshIndex as I64
+		if mIdx < scene.meshes.Len() {
+			let wb = TransformAabb(scene.meshes[mIdx].bounds, n.worldMatrix)
+			if !hasBounds {
+				hasBounds = true
+				minV = wb.min
+				maxV = wb.max
+			} else {
+				minV = minV.Min(wb.min)
+				maxV = maxV.Max(wb.max)
+			}
+		}
+		i += 1
+	}
+	let center = if hasBounds {
+		minV.Add(maxV).Scale(0.5)
+	} else {
+		vecmath.Vec3.Zero()
+	}
+	let radius = if hasBounds {
+		math.Max(maxV.Sub(minV).Len() * 0.65, 2.0)
+	} else {
+		10.0
+	}
+	let eye = center.Sub(lightDir.Scale(radius * 2.2))
+	let up = if math.Abs(lightDir.y) > 0.95 {
+		vecmath.Vec3.UnitZ()
+	} else {
+		vecmath.Vec3.UnitY()
+	}
+	let view = vecmath.Mat4.LookAt(eye, center, up)
+	let proj = OrthographicZO(-radius, radius, -radius, radius, 0.1, radius * 5.0)
+	proj.Mul(view)
+}
+
+def SoftRenderer3d {
+	fun RasterizeDepthTriangle(var self, v0: ClipVert, v1: ClipVert, v2: ClipVert, sSize: I64) {
+		let invW0 = 1.0f32 / v0.cw
+		let invW1 = 1.0f32 / v1.cw
+		let invW2 = 1.0f32 / v2.cw
+		let sf = sSize as F32
+		let sx0 = (v0.cx * invW0 * 0.5f32 + 0.5f32) * sf
+		let sy0 = (0.5f32 - v0.cy * invW0 * 0.5f32) * sf
+		let sz0 = v0.cz * invW0
+		let sx1 = (v1.cx * invW1 * 0.5f32 + 0.5f32) * sf
+		let sy1 = (0.5f32 - v1.cy * invW1 * 0.5f32) * sf
+		let sz1 = v1.cz * invW1
+		let sx2 = (v2.cx * invW2 * 0.5f32 + 0.5f32) * sf
+		let sy2 = (0.5f32 - v2.cy * invW2 * 0.5f32) * sf
+		let sz2 = v2.cz * invW2
+
+		var area = EdgeFn(sx0, sy0, sx1, sy1, sx2, sy2)
+		if area > -1e-4f32 && area < 1e-4f32 {
+			return
+		}
+		var ax = sx0
+		var ay = sy0
+		var az = sz0
+		var bx = sx1
+		var by = sy1
+		var bz = sz1
+		var cx = sx2
+		var cy = sy2
+		var cz = sz2
+		if area < 0.0f32 {
+			let tx = bx
+			let ty = by
+			let tz = bz
+			bx = cx
+			by = cy
+			bz = cz
+			cx = tx
+			cy = ty
+			cz = tz
+			area = -area
+		}
+		let invArea = 1.0f32 / area
+		let minX = math.ClampI64(math.Floor(math.Min(ax as F64, math.Min(bx as F64, cx as F64))) as I64, 0, sSize - 1)
+		let maxX = math.ClampI64(math.Ceil(math.Max(ax as F64, math.Max(bx as F64, cx as F64))) as I64, 0, sSize - 1)
+		let minY = math.ClampI64(math.Floor(math.Min(ay as F64, math.Min(by as F64, cy as F64))) as I64, 0, sSize - 1)
+		let maxY = math.ClampI64(math.Ceil(math.Max(ay as F64, math.Max(by as F64, cy as F64))) as I64, 0, sSize - 1)
+		var y = minY
+		for y <= maxY {
+			let py = y as F32 + 0.5f32
+			let rowOff = y * sSize
+			var x = minX
+			for x <= maxX {
+				let px = x as F32 + 0.5f32
+				let w0 = EdgeFn(bx, by, cx, cy, px, py)
+				let w1 = EdgeFn(cx, cy, ax, ay, px, py)
+				let w2 = EdgeFn(ax, ay, bx, by, px, py)
+				if w0 >= 0.0f32 && w1 >= 0.0f32 && w2 >= 0.0f32 {
+					let l0 = w0 * invArea
+					let l1 = w1 * invArea
+					let l2 = w2 * invArea
+					let z = l0 * az + l1 * bz + l2 * cz
+					if z >= 0.0f32 && z <= 1.0f32 {
+						let idx = rowOff + x
+						if z < self.shadowBuf[idx] {
+							self.shadowBuf.Set(idx, z)
+						}
+					}
+				}
+				x += 1
+			}
+			y += 1
+		}
+	}
+}
