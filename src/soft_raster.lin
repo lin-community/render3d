@@ -25,8 +25,10 @@ pub struct SoftRenderer3d {
 	depthBuf: List[F32]
 	shadowBuf: List[F32]
 	renderList: RenderList
-	frameLights: PreparedFrameLights
+	frameLightsRef: ^PreparedFrameLights
+	prepMatRef: ^PreparedMaterial
 	drawCtx: ^DrawShaderCtx
+	ctxF32: List[F32]
 	// SoA vertex scratch reused across draw calls
 	srcX: List[F32]
 	srcY: List[F32]
@@ -79,8 +81,10 @@ def SoftRenderer3d {
 			depthBuf: depthBuf
 			shadowBuf: shadowBuf
 			renderList: RenderList.New()
-			frameLights: PreparedFrameLights.New()
+			frameLightsRef: NewPreparedFrameLightsRef()
+			prepMatRef: NewEmptyPreparedMaterial()
 			drawCtx: NewDrawShaderCtx()
+			ctxF32: NewCtxF32()
 			srcX: []
 			srcY: []
 			srcZ: []
@@ -267,7 +271,7 @@ def SoftRenderer3d {
 		self.lastPixelsShaded = 0
 		self.ClearBuffers(scene.clearColor, var target)
 		scene.CollectRenderList(camera, true, var self.renderList)
-		self.frameLights.UpdateFromScene(scene, self.config.enableFog)
+		UpdatePreparedFrameLightsRef(self.frameLightsRef, scene, self.config.enableFog)
 
 		let zNearEps: F32 = 1e-4f32
 		let defaultMat = Material3d.DefaultUnlit(vecmath.Vec4.New(0.9, 0.9, 0.95, 1.0))
@@ -383,7 +387,7 @@ def SoftRenderer3d {
 		}
 
 		// 2. Main color pass (opaque first, then back-to-front transparent)
-		let anyShadowCaster = hasShadow && self.frameLights.HasAnyShadowCaster()
+		let anyShadowCaster = hasShadow && HasAnyShadowCasterRef(self.frameLightsRef)
 		let camX = camera.eye.x as F32
 		let camY = camera.eye.y as F32
 		let camZ = camera.eye.z as F32
@@ -416,16 +420,17 @@ def SoftRenderer3d {
 						} else {
 							defaultMat
 						}
-						var prepMat = PreparedMaterial.FromMaterial(mat, scene.textures, self.config.enableBilinear)
+						let pMat = self.prepMatRef
+						UpdatePreparedMaterialRef(pMat, mat, scene.textures, self.config.enableBilinear)
 						let mvp = self.renderList.viewProjZO.Mul(call.modelMatrix)
 						self.PrepareMeshScratch(mesh, mvp, call.modelMatrix, call.normalMatrix)
-						let hasUvs = prepMat.hasTexture && mesh.uvs.Len() == mesh.VertexCount() * 2
+						let hasUvs = pMat.hasTexture && mesh.uvs.Len() == mesh.VertexCount() * 2
 						let useShadow = anyShadowCaster && call.receiveShadow
 						let triCount = mesh.TriangleCount()
-						if prepMat.hasTexture {
-							let texPx = scene.textures[prepMat.texIndex].pixels
+						if pMat.hasTexture {
+							let texPx = scene.textures[pMat.texIndex].pixels
 							fixed (texPx) {
-								// SAFETY: texPx is pinned for >= prepMat.texW * prepMat.texH elements.
+								// SAFETY: texPx is pinned for >= pMat.texW * pMat.texH elements.
 								let texPtr = unsafe { texPx.AsPtr() }
 								let ctx = self.drawCtx
 								UpdateDrawShaderCtx(
@@ -441,10 +446,11 @@ def SoftRenderer3d {
 									isTrans,
 									self.config.enableBackfaceCull,
 									useShadow,
-									var prepMat,
-									var self.frameLights,
+									pMat,
+									self.frameLightsRef,
 									var shadowMat
 								)
+								FillDrawCtxF32(var self.ctxF32, ctx, camX, camY, camZ)
 								self.DrawPreparedMesh(
 									mesh,
 									triCount,
@@ -456,7 +462,7 @@ def SoftRenderer3d {
 									sPtr,
 									bufPtr,
 									texPtr,
-									var prepMat,
+									pMat,
 									camX,
 									camY,
 									camZ
@@ -477,10 +483,11 @@ def SoftRenderer3d {
 								isTrans,
 								self.config.enableBackfaceCull,
 								useShadow,
-								var prepMat,
-								var self.frameLights,
+								pMat,
+								self.frameLightsRef,
 								var shadowMat
 							)
+							FillDrawCtxF32(var self.ctxF32, ctx, camX, camY, camZ)
 							self.DrawPreparedMesh(
 								mesh,
 								triCount,
@@ -492,7 +499,7 @@ def SoftRenderer3d {
 								sPtr,
 								bufPtr,
 								bufPtr,
-								var prepMat,
+								pMat,
 								camX,
 								camY,
 								camZ

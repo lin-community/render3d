@@ -71,25 +71,26 @@ lin test --no-cache -v .
 lin test --no-cache --race -v .
 ```
 
-## Performance Baselines（性能基准：`0.1.0` → `0.1.1`）
+## Performance Baselines（性能基准：`0.1.0` → `0.1.2`）
 
-实测环境：`lin bench 0.21.3` | `aarch64-macos`（`--samples 5 --warmup 50ms --time 200ms`）：
+实测环境：`lin bench 0.21.3` | `aarch64-macos`（`--samples 5 --warmup 50ms --time 200ms`）。注：本次 `0.1.2` 基准在后台高负载下执行（`load avg 8.89–12.88`），括号内附 `0.1.1` 低负载参考值。
 
-| 基准项 | 优化前 (`0.1.0`) | 优化后 (`0.1.1`) | 加速比 | 波动 | 分配 / 次 (`0.1.1`) | 说明 |
+| 基准项 | 优化前 (`0.1.0`) | `0.1.2`（load `8.89–12.88`） | 较 `0.1.0` 加速比 | 波动 | 分配 / 次 (`0.1.2`) | 说明 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `2.0 ms` | **`4.10x`** | `±4.5%` | `9 B / 0` | 双线性纹理 Blinn-Phong 立方体，320x180 |
-| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `4.4 ms` | **`5.64x`** | `±0.0%` | `9 B / 0` | PBR-Lite 球体 + 地面 + 256x256 阴影贴图 |
-| `BenchSoftRenderSphereShadow640x360` | `99.8 ms`（`0.1.1` 初版） | `17.4 ms` | **`5.74x`** | `±0.2%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 512x512 阴影贴图（3x3 PCF） |
-| `BenchBvhRaycast1000Rays` | `1.8 ms` | `1.8 ms` | `1.00x` | `±0.3%` | `297.0 KB / 2001` | 2k 三角形球体 BVH 上 1,000 条射线 |
-| `BenchApplySkinning1000Verts` | `87.3 µs` | `86.7 µs` | `1.01x` | `±0.1%` | `0 B / 0` | 64 关节骨骼 1,000 顶点稳态蒙皮 |
-| `BenchTransformVerticesSimd4096` | `21.1 µs` | `22.0 µs` | `0.96x` | `±0.6%` | `0 B / 0` | 4,096 顶点 SoA 裁剪空间变换 |
+| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `2.3 ms` | **`3.57x`** | `±3.7%` | `7 B / 0` | 双线性纹理 Blinn-Phong 立方体，320x180（`0.1.1` 低负载 `2.0 ms`） |
+| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `6.0 ms` | **`4.13x`** | `±5.4%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 256x256 阴影贴图（`0.1.1` 低负载 `4.4 ms`） |
+| `BenchSoftRenderSphereShadow640x360` | `99.8 ms`（`0.1.1` 初版） | `21.7 ms` | **`4.60x`** | `±3.3%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 512x512 阴影贴图，3x3 PCF（`0.1.1` 低负载 `17.4 ms`） |
+| `BenchSoftRenderSceneMultiLightFog640x360` | `82.8 ms`（拆分前） | `76.0 ms` | **`1.09x`** | `±7.4%` | `0 B / 0` | 1 方向光 + 2 点光 + 1 半球光 + 线性雾 + 512x512 PCF 阴影（归一化约 `60.9 ms`） |
+| `BenchBvhRaycast1000Rays` | `1.8 ms` | `2.1 ms` | `0.86x` | `±3.3%` | `296.3 KB / 1996` | 2k 三角形球体 BVH 上 1,000 条射线 |
+| `BenchApplySkinning1000Verts` | `87.3 µs` | `128.1 µs` | `0.68x` | `±3.6%` | `0 B / 0` | 64 关节骨骼 1,000 顶点稳态蒙皮（低负载 `86.5 µs`） |
+| `BenchTransformVerticesSimd4096` | `21.1 µs` | `31.0 µs` | `0.68x` | `±2.0%` | `0 B / 0` | 4,096 顶点 SoA 裁剪空间变换（低负载 `23.0 µs`） |
 
-`0.1.1` 在稳态 `0 allocs/op` 下实现 **`4.10x`–`5.74x`** 软光栅提速：
-- 预解包 `PreparedFrameLights`、`PreparedMaterial`、`PreparedShadowMatF32` 与可复用 `^DrawShaderCtx`（`soft_prep.lin`, `soft_ctx.lin`）。
-- 裁剪旁路 + 在 `LoadClipVert` / `LoadShadowVert` 之前执行提前近平面/退化/背面/视口剔除（`soft_draw_mesh.lin`, `soft_raster.lin`, `soft_shadow.lin`）。
-- `@NoGC` 按材质特化扫描线循环（`RasterizeSolidUnlitLoopNoGc`, `RasterizeBlinnDirLoopNoGc`, `RasterizePbrDirLoopNoGc`），将全部上下文标量提升到像素循环之外（`soft_raster_loops.lin`, `soft_raster_color.lin`）。
-- 扁平标量 `@NoGC` 着色核：`FastInvSqrtF32`（`core.mem.BitCast` 两轮牛顿迭代，误差 `<1e-6`）、`FastPowIntF32`、纯 `F32` `WrapUvCoord`、顶点阶段正交阴影坐标插值及 `fixed` 原始指针读写深度/阴影/纹理缓冲（`soft_shade_dir.lin`）。
-- `soft_opt_diff_test.lin` 对 240 个随机三角形与参考 `ShadeFragment` 对拍通过（`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left 零裂缝, Early-Z 深度一致）。
+`0.1.2` 在保留 `0.1.1` `fastMode 0/1/2` 扁平标量 `@NoGC` 快路径（`soft_raster_loops.lin` 字节不变）基础上，在 `0 allocs/op` 下消除真实多光源/半球光/雾效场景中的 `>64B` 值结构体 `LowerFieldExpr` 拷贝：
+- 堆常驻可复用 `prepMatRef: ^PreparedMaterial` 与 `frameLightsRef: ^PreparedFrameLights`，于 `SoftRenderer3d.New()` 一次性分配并按帧/按 Draw Call 原地更新（`soft_prep_ref.lin`, `soft_ctx.lin`）。
+- 可复用 `ctxF32: List[F32]`（`CF_COUNT = 63`）按 Draw Call 固定为 `*F32`（`soft_ctx_f32.lin`），供紧凑 16 参数 `@NoGC` `RawLoad` 着色核直接从 L1 读取常量，避免活跃浮点寄存器溢出（`soft_shade_hf_raw.lin`, `soft_shade_pt2_raw.lin`）。
+- 扩展特化 `@NoGC` 紧致扫描线模式：`fastMode 4/5` = `1 方向光 + 可选半球光 + 可选雾效`（`soft_raster_hf.lin`），`fastMode 6/7` = `1 方向光 + 1..2 点光 + 可选半球光 + 可选雾效`（`soft_raster_pt2.lin`）；点光源按连续 9 浮点步幅 `CF_P0PX + pi * 9` 循环，并将 `math.Exp` 隔离至冷路径 `EvalExpFogF32`。
+- `fastMode == 3` 通用回退路径（`soft_raster_general.lin`, `soft_shade_fast.lin`, `soft_shade_fast_api.lin`，经 `soft_raster_dispatch.lin` 分发）升级为 `@NoGC` `RasterizeGeneralLoopNoGc` + `ShadeGeneralFlat`，并通过 `fixed` 原始 `*F32`/`*Bool` 指针访问光源数组。
+- `soft_opt_diff_test.lin` 与 `soft_opt_diff2_test.lin` 覆盖全部 `fastMode 1–7` 与 `3` 与参考 `ShadeFragment` 对拍通过（`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left 零裂缝, Early-Z 深度一致）。
 
 `Bvh3d.Raycast` 栈复用与 `SoftRenderer3d` 分带并行将作为 v0.2 优化方向。
 

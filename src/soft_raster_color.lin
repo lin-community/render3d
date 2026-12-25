@@ -7,12 +7,13 @@ def SoftRenderer3d {
 	fun RasterizeColorTriangleCtx(
 		var self,
 		ctx: ^DrawShaderCtx,
+		cPtr: *F32,
 		dPtr: *F32,
 		sPtr: *F32,
 		bPtr: *U32,
 		texPtr: *U32,
-		var mat: PreparedMaterial,
-		var lights: PreparedFrameLights,
+		mat: ^PreparedMaterial,
+		lights: ^PreparedFrameLights,
 		camX: F32,
 		camY: F32,
 		camZ: F32,
@@ -360,14 +361,16 @@ def SoftRenderer3d {
 				maxYi
 			)
 		} else {
-			self.RasterizeGeneralLoop(
+			self.lastPixelsShaded += DispatchExtendedRaster(
+				fm,
 				ctx,
+				cPtr,
+				mat,
+				lights,
 				dPtr,
 				sPtr,
 				bPtr,
 				texPtr,
-				var mat,
-				var lights,
 				camX,
 				camY,
 				camZ,
@@ -452,6 +455,10 @@ def SoftRenderer3d {
 		stride: I64
 	) {
 		let ctx = self.drawCtx
+		let matRef = self.prepMatRef
+		let lightsRef = self.frameLightsRef
+		CopyPreparedMaterialToRef(matRef, var mat)
+		CopyPreparedFrameLightsToRef(lightsRef, var lights)
 		UpdateDrawShaderCtx(
 			ctx,
 			self.width,
@@ -465,60 +472,67 @@ def SoftRenderer3d {
 			transparent,
 			self.config.enableBackfaceCull,
 			useShadow,
-			var mat,
-			var lights,
+			matRef,
+			lightsRef,
 			var shadowMat
 		)
+		FillDrawCtxF32(var self.ctxF32, ctx, camX, camY, camZ)
 		let invW0 = 1.0f32 / v0In.cw
 		let invW1 = 1.0f32 / v1In.cw
 		let invW2 = 1.0f32 / v2In.cw
-		self.RasterizeColorTriangleCtx(
-			ctx,
-			depthPtr,
-			shadowPtr,
-			bufPtr,
-			texPtr,
-			var mat,
-			var lights,
-			camX,
-			camY,
-			camZ,
-			v0In.cx * invW0 * ctx.wfHalf + ctx.wfHalf,
-			ctx.hfHalf - v0In.cy * invW0 * ctx.hfHalf,
-			v0In.cz,
-			invW0,
-			v0In.wx,
-			v0In.wy,
-			v0In.wz,
-			v0In.nx,
-			v0In.ny,
-			v0In.nz,
-			v0In.u,
-			v0In.v,
-			v1In.cx * invW1 * ctx.wfHalf + ctx.wfHalf,
-			ctx.hfHalf - v1In.cy * invW1 * ctx.hfHalf,
-			v1In.cz,
-			invW1,
-			v1In.wx,
-			v1In.wy,
-			v1In.wz,
-			v1In.nx,
-			v1In.ny,
-			v1In.nz,
-			v1In.u,
-			v1In.v,
-			v2In.cx * invW2 * ctx.wfHalf + ctx.wfHalf,
-			ctx.hfHalf - v2In.cy * invW2 * ctx.hfHalf,
-			v2In.cz,
-			invW2,
-			v2In.wx,
-			v2In.wy,
-			v2In.wz,
-			v2In.nx,
-			v2In.ny,
-			v2In.nz,
-			v2In.u,
-			v2In.v
-		)
+		let cF32 = self.ctxF32
+		fixed (cF32) {
+			// SAFETY: cF32 is pinned and initialized to CF_COUNT (63) elements for the call.
+			let cPtr = unsafe { cF32.AsPtr() }
+			self.RasterizeColorTriangleCtx(
+				ctx,
+				cPtr,
+				depthPtr,
+				shadowPtr,
+				bufPtr,
+				texPtr,
+				matRef,
+				lightsRef,
+				camX,
+				camY,
+				camZ,
+				v0In.cx * invW0 * ctx.wfHalf + ctx.wfHalf,
+				ctx.hfHalf - v0In.cy * invW0 * ctx.hfHalf,
+				v0In.cz,
+				invW0,
+				v0In.wx,
+				v0In.wy,
+				v0In.wz,
+				v0In.nx,
+				v0In.ny,
+				v0In.nz,
+				v0In.u,
+				v0In.v,
+				v1In.cx * invW1 * ctx.wfHalf + ctx.wfHalf,
+				ctx.hfHalf - v1In.cy * invW1 * ctx.hfHalf,
+				v1In.cz,
+				invW1,
+				v1In.wx,
+				v1In.wy,
+				v1In.wz,
+				v1In.nx,
+				v1In.ny,
+				v1In.nz,
+				v1In.u,
+				v1In.v,
+				v2In.cx * invW2 * ctx.wfHalf + ctx.wfHalf,
+				ctx.hfHalf - v2In.cy * invW2 * ctx.hfHalf,
+				v2In.cz,
+				invW2,
+				v2In.wx,
+				v2In.wy,
+				v2In.wz,
+				v2In.nx,
+				v2In.ny,
+				v2In.nz,
+				v2In.u,
+				v2In.v
+			)
+		}
 	}
 }

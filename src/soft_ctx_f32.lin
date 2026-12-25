@@ -1,0 +1,145 @@
+//! Flat `List[F32]` shader-constant buffer (`CF_COUNT = 63`, allocated once in
+//! `SoftRenderer3d.New()`, `0 B / 0 allocs/op`). Pinned once per draw call to `*F32` so
+//! `@NoGC` scanline loops read constants via 1-cycle L1 `RawLoad` (`unsafe { cPtr[CF_*] }`)
+//! without hoisting 40+ FP locals or spilling 70+ function arguments onto the stack.
+
+const CF_MBR: I64 = 0
+const CF_MBG: I64 = 1
+const CF_MBB: I64 = 2
+const CF_MBA: I64 = 3
+const CF_MSR: I64 = 4
+const CF_MSG: I64 = 5
+const CF_MSB: I64 = 6
+const CF_MSH: I64 = 7
+const CF_MMET: I64 = 8
+const CF_MKD: I64 = 9
+const CF_MKS: I64 = 10
+const CF_MOMK: I64 = 11
+const CF_MA2: I64 = 12
+const CF_MA2M1: I64 = 13
+const CF_MAMBF: I64 = 14
+const CF_AMBR: I64 = 15
+const CF_AMBG: I64 = 16
+const CF_AMBB: I64 = 17
+const CF_D0LX: I64 = 18
+const CF_D0LY: I64 = 19
+const CF_D0LZ: I64 = 20
+const CF_D0R: I64 = 21
+const CF_D0G: I64 = 22
+const CF_D0B: I64 = 23
+const CF_HGNDR: I64 = 24
+const CF_HGNDG: I64 = 25
+const CF_HGNDB: I64 = 26
+const CF_HDIFR: I64 = 27
+const CF_HDIFG: I64 = 28
+const CF_HDIFB: I64 = 29
+const CF_FOGSTART: I64 = 30
+const CF_FOGINVSPAN: I64 = 31
+const CF_FOGDENS: I64 = 32
+const CF_FOGR: I64 = 33
+const CF_FOGG: I64 = 34
+const CF_FOGB: I64 = 35
+const CF_P0PX: I64 = 36
+const CF_P0PY: I64 = 37
+const CF_P0PZ: I64 = 38
+const CF_P0R: I64 = 39
+const CF_P0G: I64 = 40
+const CF_P0B: I64 = 41
+const CF_P0RNG: I64 = 42
+const CF_P0RNGSQ: I64 = 43
+const CF_P0INVRNG: I64 = 44
+const CF_P1PX: I64 = 45
+const CF_P1PY: I64 = 46
+const CF_P1PZ: I64 = 47
+const CF_P1R: I64 = 48
+const CF_P1G: I64 = 49
+const CF_P1B: I64 = 50
+const CF_P1RNG: I64 = 51
+const CF_P1RNGSQ: I64 = 52
+const CF_P1INVRNG: I64 = 53
+const CF_TWF: I64 = 54
+const CF_THF: I64 = 55
+const CF_TWM1F: I64 = 56
+const CF_THM1F: I64 = 57
+const CF_SSIZEF: I64 = 58
+const CF_SBIAS: I64 = 59
+const CF_CAMX: I64 = 60
+const CF_CAMY: I64 = 61
+const CF_CAMZ: I64 = 62
+const CF_COUNT: I64 = 63
+
+fun NewCtxF32() -> List[F32] {
+	var buf: List[F32] = List[F32].WithCapacity(CF_COUNT)
+	var i: I64 = 0
+	for i < CF_COUNT {
+		buf.Push(0.0f32)
+		i += 1
+	}
+	buf
+}
+
+fun FillDrawCtxF32(var buf: List[F32], ctx: ^DrawShaderCtx, camX: F32, camY: F32, camZ: F32) {
+	buf.Set(CF_MBR, ctx.mBr)
+	buf.Set(CF_MBG, ctx.mBg)
+	buf.Set(CF_MBB, ctx.mBb)
+	buf.Set(CF_MBA, ctx.mBa)
+	buf.Set(CF_MSR, ctx.mSr)
+	buf.Set(CF_MSG, ctx.mSg)
+	buf.Set(CF_MSB, ctx.mSb)
+	buf.Set(CF_MSH, ctx.mSh)
+	buf.Set(CF_MMET, ctx.mMet)
+	buf.Set(CF_MKD, ctx.mKd)
+	buf.Set(CF_MKS, ctx.mKs)
+	buf.Set(CF_MOMK, ctx.mOmk)
+	buf.Set(CF_MA2, ctx.mA2)
+	buf.Set(CF_MA2M1, ctx.mA2m1)
+	buf.Set(CF_MAMBF, ctx.mAmbF)
+	buf.Set(CF_AMBR, ctx.ambR)
+	buf.Set(CF_AMBG, ctx.ambG)
+	buf.Set(CF_AMBB, ctx.ambB)
+	buf.Set(CF_D0LX, ctx.d0Lx)
+	buf.Set(CF_D0LY, ctx.d0Ly)
+	buf.Set(CF_D0LZ, ctx.d0Lz)
+	buf.Set(CF_D0R, ctx.d0R)
+	buf.Set(CF_D0G, ctx.d0G)
+	buf.Set(CF_D0B, ctx.d0B)
+	buf.Set(CF_HGNDR, ctx.hemiGndR)
+	buf.Set(CF_HGNDG, ctx.hemiGndG)
+	buf.Set(CF_HGNDB, ctx.hemiGndB)
+	buf.Set(CF_HDIFR, ctx.hemiDiffR)
+	buf.Set(CF_HDIFG, ctx.hemiDiffG)
+	buf.Set(CF_HDIFB, ctx.hemiDiffB)
+	buf.Set(CF_FOGSTART, ctx.fogStart)
+	buf.Set(CF_FOGINVSPAN, ctx.fogInvSpan)
+	buf.Set(CF_FOGDENS, ctx.fogDensity)
+	buf.Set(CF_FOGR, ctx.fogR)
+	buf.Set(CF_FOGG, ctx.fogG)
+	buf.Set(CF_FOGB, ctx.fogB)
+	buf.Set(CF_P0PX, ctx.p0Px)
+	buf.Set(CF_P0PY, ctx.p0Py)
+	buf.Set(CF_P0PZ, ctx.p0Pz)
+	buf.Set(CF_P0R, ctx.p0R)
+	buf.Set(CF_P0G, ctx.p0G)
+	buf.Set(CF_P0B, ctx.p0B)
+	buf.Set(CF_P0RNG, ctx.p0Range)
+	buf.Set(CF_P0RNGSQ, ctx.p0RangeSq)
+	buf.Set(CF_P0INVRNG, ctx.p0InvRange)
+	buf.Set(CF_P1PX, ctx.p1Px)
+	buf.Set(CF_P1PY, ctx.p1Py)
+	buf.Set(CF_P1PZ, ctx.p1Pz)
+	buf.Set(CF_P1R, ctx.p1R)
+	buf.Set(CF_P1G, ctx.p1G)
+	buf.Set(CF_P1B, ctx.p1B)
+	buf.Set(CF_P1RNG, ctx.p1Range)
+	buf.Set(CF_P1RNGSQ, ctx.p1RangeSq)
+	buf.Set(CF_P1INVRNG, ctx.p1InvRange)
+	buf.Set(CF_TWF, ctx.twf)
+	buf.Set(CF_THF, ctx.thf)
+	buf.Set(CF_TWM1F, ctx.twm1f)
+	buf.Set(CF_THM1F, ctx.thm1f)
+	buf.Set(CF_SSIZEF, ctx.shadowSizeF)
+	buf.Set(CF_SBIAS, ctx.shadowBias)
+	buf.Set(CF_CAMX, camX)
+	buf.Set(CF_CAMY, camY)
+	buf.Set(CF_CAMZ, camZ)
+}

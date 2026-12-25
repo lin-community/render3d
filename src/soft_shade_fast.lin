@@ -1,34 +1,100 @@
 //! General `@NoGC` fragment shading kernel supporting multiple directional/point/hemisphere
-//! lights, fog, and textures. Single-directional-light no-fog scenes dispatch through
-//! `soft_shade_dir.lin` (`ShadeBlinnSingleDir` / `ShadePbrSingleDir`).
+//! lights, fog, and textures using `^PreparedMaterial`, `^PreparedFrameLights`, and pinned
+//! raw pointers (zero `>64B` value-struct memcpys, zero `List` indexing per pixel).
 
 @file:NoGC
 
 import core.math
 
 @NoGC
-fun ApplyFogFast(r: F32, g: F32, b: F32, dist: F32, var lights: PreparedFrameLights) -> struct(F32, F32, F32) {
-	let fk = lights.fogKind
-	if fk == 0i32 {
-		return .(r, g, b)
-	}
-	let f = if fk == 1i32 {
-		ClampF32((dist - lights.fogStart) * lights.fogInvSpan, 0.0f32, 1.0f32)
-	} else {
-		let att = math.Exp(-((lights.fogDensity * dist) as F64)) as F32
-		ClampF32(1.0f32 - att, 0.0f32, 1.0f32)
-	}
-	if f <= 0.0f32 {
-		return .(r, g, b)
-	}
-	.(r + (lights.fogR - r) * f, g + (lights.fogG - g) * f, b + (lights.fogB - b) * f)
+fun ApplyFogFast(r: F32, g: F32, b: F32, dist: F32, lights: ^PreparedFrameLights) -> struct(F32, F32, F32) {
+	ApplyFogFlat(
+		r,
+		g,
+		b,
+		dist,
+		lights.fogKind,
+		lights.fogStart,
+		lights.fogInvSpan,
+		lights.fogDensity,
+		lights.fogR,
+		lights.fogG,
+		lights.fogB
+	)
 }
 
 @NoGC
-fun ShadeFragmentFast(
-	var mat: PreparedMaterial,
-	var lights: PreparedFrameLights,
+fun ShadeGeneralFlat(
+	mKind: I32,
+	mBr: F32,
+	mBg: F32,
+	mBb: F32,
+	mBa: F32,
+	mSr: F32,
+	mSg: F32,
+	mSb: F32,
+	mSh: F32,
+	mShI: I64,
+	mHasSpec: Bool,
+	mMet: F32,
+	mKd: F32,
+	mKs: F32,
+	mOmk: F32,
+	mA2: F32,
+	mA2m1: F32,
+	mAmbF: F32,
+	hasTex: Bool,
 	texPtr: *U32,
+	tw: I64,
+	th: I64,
+	twf: F32,
+	thf: F32,
+	twm1f: F32,
+	thm1f: F32,
+	tRep: Bool,
+	tBil: Bool,
+	ambR: F32,
+	ambG: F32,
+	ambB: F32,
+	dirCount: I64,
+	d0Lx: F32,
+	d0Ly: F32,
+	d0Lz: F32,
+	d0R: F32,
+	d0G: F32,
+	d0B: F32,
+	d0Cs: Bool,
+	dirLxPtr: *F32,
+	dirLyPtr: *F32,
+	dirLzPtr: *F32,
+	dirRPtr: *F32,
+	dirGPtr: *F32,
+	dirBPtr: *F32,
+	dirCsPtr: *Bool,
+	ptCount: I64,
+	ptPxPtr: *F32,
+	ptPyPtr: *F32,
+	ptPzPtr: *F32,
+	ptRPtr: *F32,
+	ptGPtr: *F32,
+	ptBPtr: *F32,
+	ptRangePtr: *F32,
+	ptRangeSqPtr: *F32,
+	ptInvRangePtr: *F32,
+	hasHemi: Bool,
+	hGndR: F32,
+	hGndG: F32,
+	hGndB: F32,
+	hDifR: F32,
+	hDifG: F32,
+	hDifB: F32,
+	fogKind: I32,
+	fogStart: F32,
+	fogInvSpan: F32,
+	fogDensity: F32,
+	fogR: F32,
+	fogG: F32,
+	fogB: F32,
 	camX: F32,
 	camY: F32,
 	camZ: F32,
@@ -50,32 +116,19 @@ fun ShadeFragmentFast(
 	shadowBias: F32,
 	shadowPcf3x3: Bool
 ) -> U32 {
-	var br = mat.br
-	var bg = mat.bg
-	var bb = mat.bb
-	var ba = mat.ba
-	if mat.hasTexture {
-		let tx = SampleTexFlat(
-			texPtr,
-			mat.texW,
-			mat.texH,
-			mat.texWf,
-			mat.texHf,
-			mat.texWm1f,
-			mat.texHm1f,
-			mat.texRepeat,
-			mat.texBilinear,
-			u,
-			v
-		)
+	var br = mBr
+	var bg = mBg
+	var bb = mBb
+	var ba = mBa
+	if hasTex {
+		let tx = SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, tRep, tBil, u, v)
 		br *= tx.0
 		bg *= tx.1
 		bb *= tx.2
 		ba *= tx.3
 	}
-
-	if mat.kind == 0i32 {
-		if lights.fogKind != 0i32 {
+	if mKind == 0i32 {
+		if fogKind != 0i32 {
 			let dx = camX - wx
 			let dy = camY - wy
 			let dz = camZ - wz
@@ -85,7 +138,7 @@ fun ShadeFragmentFast(
 			} else {
 				0.0f32
 			}
-			let fogged = ApplyFogFast(br, bg, bb, dist, var lights)
+			let fogged = ApplyFogFlat(br, bg, bb, dist, fogKind, fogStart, fogInvSpan, fogDensity, fogR, fogG, fogB)
 			return PackRgbaFastF32(fogged.0, fogged.1, fogged.2, ba)
 		}
 		return PackRgbaFastF32(br, bg, bb, ba)
@@ -104,36 +157,52 @@ fun ShadeFragmentFast(
 	let ny = nyIn * invN
 	let nz = nzIn * invN
 
-	var outR = br * lights.ambientR * mat.ambientFactor
-	var outG = bg * lights.ambientG * mat.ambientFactor
-	var outB = bb * lights.ambientB * mat.ambientFactor
+	var outR = br * ambR * mAmbF
+	var outG = bg * ambG * mAmbF
+	var outB = bb * ambB * mAmbF
 
-	if mat.kind == 1i32 {
+	if mKind == 1i32 {
 		var shadowComputed = false
 		var shadowVal: F32 = 1.0f32
 		var li: I64 = 0
-		for li < lights.dirCount {
+		for li < dirCount {
+			// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 			let lx = if li == 0 {
-				lights.dir0Lx
+				d0Lx
 			} else {
-				lights.dirLx[li]
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+				unsafe {
+					dirLxPtr[li]
+				}
 			}
+			// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 			let ly = if li == 0 {
-				lights.dir0Ly
+				d0Ly
 			} else {
-				lights.dirLy[li]
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+				unsafe {
+					dirLyPtr[li]
+				}
 			}
+			// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 			let lz = if li == 0 {
-				lights.dir0Lz
+				d0Lz
 			} else {
-				lights.dirLz[li]
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+				unsafe {
+					dirLzPtr[li]
+				}
 			}
 			let nDotL = ClampF32(nx * lx + ny * ly + nz * lz, 0.0f32, 1.0f32)
 			if nDotL > 0.0f32 {
+				// SAFETY: li < dirCount; dirCsPtr pinned for >= dirCount elems.
 				let cs = if li == 0 {
-					lights.dir0CastShadow
+					d0Cs
 				} else {
-					lights.dirCastShadow[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirCsPtr[li]
+					}
 				}
 				var shF: F32 = 1.0f32
 				if useShadow && cs {
@@ -153,116 +222,144 @@ fun ShadeFragmentFast(
 					shF = shadowVal
 				}
 				var spec: F32 = 0.0f32
-				if mat.hasSpecular {
+				if mHasSpec {
 					let hxRaw = lx + vdx
 					let hyRaw = ly + vdy
 					let hzRaw = lz + vdz
 					let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
 					if invH > 0.0f32 {
 						let nDotH = ClampF32((nx * hxRaw + ny * hyRaw + nz * hzRaw) * invH, 0.0f32, 1.0f32)
-						spec = EvalSpecPowF32(nDotH, mat.shininess, mat.shininessInt)
+						spec = EvalSpecPowF32(nDotH, mSh, mShI)
 					}
 				}
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 				let lr = (if li == 0 {
-					lights.dir0R
+					d0R
 				} else {
-					lights.dirR[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirRPtr[li]
+					}
 				}) * shF
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 				let lg = (if li == 0 {
-					lights.dir0G
+					d0G
 				} else {
-					lights.dirG[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirGPtr[li]
+					}
 				}) * shF
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 				let lb = (if li == 0 {
-					lights.dir0B
+					d0B
 				} else {
-					lights.dirB[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirBPtr[li]
+					}
 				}) * shF
-				outR += lr * (br * nDotL + mat.sr * spec)
-				outG += lg * (bg * nDotL + mat.sg * spec)
-				outB += lb * (bb * nDotL + mat.sb * spec)
+				outR += lr * (br * nDotL + mSr * spec)
+				outG += lg * (bg * nDotL + mSg * spec)
+				outB += lb * (bb * nDotL + mSb * spec)
 			}
 			li += 1
 		}
 		var pi: I64 = 0
-		for pi < lights.ptCount {
-			let dx = lights.ptPx[pi] - wx
-			let dy = lights.ptPy[pi] - wy
-			let dz = lights.ptPz[pi] - wz
-			let d2 = dx * dx + dy * dy + dz * dz
-			let rng = lights.ptRange[pi]
-			if d2 > 1e-6f32 && (rng <= 0.0f32 || d2 <= lights.ptRangeSq[pi]) {
-				let invDist = FastInvSqrtF32(d2)
-				let dist = d2 * invDist
-				let lx = dx * invDist
-				let ly = dy * invDist
-				let lz = dz * invDist
-				let nDotL = ClampF32(nx * lx + ny * ly + nz * lz, 0.0f32, 1.0f32)
-				if nDotL > 0.0f32 {
-					let att = if rng > 0.0f32 {
-						let t = ClampF32(1.0f32 - dist * lights.ptInvRange[pi], 0.0f32, 1.0f32)
-						t * t / (1.0f32 + d2 * 0.25f32)
-					} else {
-						1.0f32 / (1.0f32 + d2)
-					}
-					var spec: F32 = 0.0f32
-					if mat.hasSpecular {
-						let hxRaw = lx + vdx
-						let hyRaw = ly + vdy
-						let hzRaw = lz + vdz
-						let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
-						if invH > 0.0f32 {
-							let nDotH = ClampF32((nx * hxRaw + ny * hyRaw + nz * hzRaw) * invH, 0.0f32, 1.0f32)
-							spec = EvalSpecPowF32(nDotH, mat.shininess, mat.shininessInt)
-						}
-					}
-					outR += lights.ptR[pi] * att * (br * nDotL + mat.sr * spec)
-					outG += lights.ptG[pi] * att * (bg * nDotL + mat.sg * spec)
-					outB += lights.ptB[pi] * att * (bb * nDotL + mat.sb * spec)
-				}
+		for pi < ptCount {
+			// SAFETY: pi < ptCount; pt*Ptr pinned for >= ptCount elems.
+			let c = unsafe {
+				EvalBlinnPointFlat(
+					br,
+					bg,
+					bb,
+					mSr,
+					mSg,
+					mSb,
+					mSh,
+					mShI,
+					mHasSpec,
+					wx,
+					wy,
+					wz,
+					nx,
+					ny,
+					nz,
+					vdx,
+					vdy,
+					vdz,
+					ptPxPtr[pi],
+					ptPyPtr[pi],
+					ptPzPtr[pi],
+					ptRPtr[pi],
+					ptGPtr[pi],
+					ptBPtr[pi],
+					ptRangePtr[pi],
+					ptRangeSqPtr[pi],
+					ptInvRangePtr[pi]
+				)
 			}
+			outR += c.0
+			outG += c.1
+			outB += c.2
 			pi += 1
 		}
-		if lights.hasHemi {
+		if hasHemi {
 			let hw = ClampF32(ny * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
-			outR += br * (lights.hemiGndR + lights.hemiDiffR * hw)
-			outG += bg * (lights.hemiGndG + lights.hemiDiffG * hw)
-			outB += bb * (lights.hemiGndB + lights.hemiDiffB * hw)
+			outR += br * (hGndR + hDifR * hw)
+			outG += bg * (hGndG + hDifG * hw)
+			outB += bb * (hGndB + hDifB * hw)
 		}
 	} else {
-		let f0r = 0.04f32 + (br - 0.04f32) * mat.metal
-		let f0g = 0.04f32 + (bg - 0.04f32) * mat.metal
-		let f0b = 0.04f32 + (bb - 0.04f32) * mat.metal
-		let brKdPi = br * mat.kdBase * INV_PI_F32
-		let bgKdPi = bg * mat.kdBase * INV_PI_F32
-		let bbKdPi = bb * mat.kdBase * INV_PI_F32
+		let f0r = 0.04f32 + (br - 0.04f32) * mMet
+		let f0g = 0.04f32 + (bg - 0.04f32) * mMet
+		let f0b = 0.04f32 + (bb - 0.04f32) * mMet
+		let brKdPi = br * mKd * INV_PI_F32
+		let bgKdPi = bg * mKd * INV_PI_F32
+		let bbKdPi = bb * mKd * INV_PI_F32
 		let nDotV = ClampF32(nx * vdx + ny * vdy + nz * vdz, 0.001f32, 1.0f32)
-		let gV = nDotV / (nDotV * mat.oneMinusKSmith + mat.kSmith)
+		let gV = nDotV / (nDotV * mOmk + mKs)
 		var shadowComputed = false
 		var shadowVal: F32 = 1.0f32
 		var li: I64 = 0
-		for li < lights.dirCount {
+		for li < dirCount {
+			// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 			let lx = if li == 0 {
-				lights.dir0Lx
+				d0Lx
 			} else {
-				lights.dirLx[li]
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+				unsafe {
+					dirLxPtr[li]
+				}
 			}
+			// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 			let ly = if li == 0 {
-				lights.dir0Ly
+				d0Ly
 			} else {
-				lights.dirLy[li]
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+				unsafe {
+					dirLyPtr[li]
+				}
 			}
+			// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 			let lz = if li == 0 {
-				lights.dir0Lz
+				d0Lz
 			} else {
-				lights.dirLz[li]
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+				unsafe {
+					dirLzPtr[li]
+				}
 			}
 			let nDotL = ClampF32(nx * lx + ny * ly + nz * lz, 0.0f32, 1.0f32)
 			if nDotL > 0.0f32 {
+				// SAFETY: li < dirCount; dirCsPtr pinned for >= dirCount elems.
 				let cs = if li == 0 {
-					lights.dir0CastShadow
+					d0Cs
 				} else {
-					lights.dirCastShadow[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirCsPtr[li]
+					}
 				}
 				var shF: F32 = 1.0f32
 				if useShadow && cs {
@@ -290,14 +387,14 @@ fun ShadeFragmentFast(
 				let hz = hzRaw * invH
 				let nDotH = ClampF32(nx * hx + ny * hy + nz * hz, 0.0f32, 1.0f32)
 				let vDotH = ClampF32(vdx * hx + vdy * hy + vdz * hz, 0.0f32, 1.0f32)
-				let dTerm = nDotH * nDotH * mat.alpha2Minus1 + 1.0f32
+				let dTerm = nDotH * nDotH * mA2m1 + 1.0f32
 				let dDenom = PI_F32 * dTerm * dTerm
 				let ndf = if dDenom > 1e-7f32 {
-					mat.alpha2 / dDenom
+					mA2 / dDenom
 				} else {
 					0.0f32
 				}
-				let gL = nDotL / (nDotL * mat.oneMinusKSmith + mat.kSmith)
+				let gL = nDotL / (nDotL * mOmk + mKs)
 				let fu = 1.0f32 - vDotH
 				let fu2 = fu * fu
 				let fresBase = fu2 * fu2 * fu
@@ -306,92 +403,93 @@ fun ShadeFragmentFast(
 				let fb = f0b + (1.0f32 - f0b) * fresBase
 				let specScale = ndf * gV * gL / (4.0f32 * nDotV * nDotL + 1e-4f32)
 				let rad = shF * nDotL
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 				outR += (if li == 0 {
-					lights.dir0R
+					d0R
 				} else {
-					lights.dirR[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirRPtr[li]
+					}
 				}) * rad * ((1.0f32 - fr) * brKdPi + fr * specScale)
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 				outG += (if li == 0 {
-					lights.dir0G
+					d0G
 				} else {
-					lights.dirG[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirGPtr[li]
+					}
 				}) * rad * ((1.0f32 - fg) * bgKdPi + fg * specScale)
+				// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
 				outB += (if li == 0 {
-					lights.dir0B
+					d0B
 				} else {
-					lights.dirB[li]
+					// SAFETY: li < dirCount; dir*Ptr pinned for >= dirCount elems.
+					unsafe {
+						dirBPtr[li]
+					}
 				}) * rad * ((1.0f32 - fb) * bbKdPi + fb * specScale)
 			}
 			li += 1
 		}
 		var pi: I64 = 0
-		for pi < lights.ptCount {
-			let dx = lights.ptPx[pi] - wx
-			let dy = lights.ptPy[pi] - wy
-			let dz = lights.ptPz[pi] - wz
-			let d2 = dx * dx + dy * dy + dz * dz
-			let rng = lights.ptRange[pi]
-			if d2 > 1e-6f32 && (rng <= 0.0f32 || d2 <= lights.ptRangeSq[pi]) {
-				let invDist = FastInvSqrtF32(d2)
-				let dist = d2 * invDist
-				let lx = dx * invDist
-				let ly = dy * invDist
-				let lz = dz * invDist
-				let nDotL = ClampF32(nx * lx + ny * ly + nz * lz, 0.0f32, 1.0f32)
-				if nDotL > 0.0f32 {
-					let att = if rng > 0.0f32 {
-						let t = ClampF32(1.0f32 - dist * lights.ptInvRange[pi], 0.0f32, 1.0f32)
-						t * t / (1.0f32 + d2 * 0.25f32)
-					} else {
-						1.0f32 / (1.0f32 + d2)
-					}
-					let hxRaw = lx + vdx
-					let hyRaw = ly + vdy
-					let hzRaw = lz + vdz
-					let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
-					let hx = hxRaw * invH
-					let hy = hyRaw * invH
-					let hz = hzRaw * invH
-					let nDotH = ClampF32(nx * hx + ny * hy + nz * hz, 0.0f32, 1.0f32)
-					let vDotH = ClampF32(vdx * hx + vdy * hy + vdz * hz, 0.0f32, 1.0f32)
-					let dTerm = nDotH * nDotH * mat.alpha2Minus1 + 1.0f32
-					let dDenom = PI_F32 * dTerm * dTerm
-					let ndf = if dDenom > 1e-7f32 {
-						mat.alpha2 / dDenom
-					} else {
-						0.0f32
-					}
-					let gL = nDotL / (nDotL * mat.oneMinusKSmith + mat.kSmith)
-					let fu = 1.0f32 - vDotH
-					let fu2 = fu * fu
-					let fresBase = fu2 * fu2 * fu
-					let fr = f0r + (1.0f32 - f0r) * fresBase
-					let fg = f0g + (1.0f32 - f0g) * fresBase
-					let fb = f0b + (1.0f32 - f0b) * fresBase
-					let specScale = ndf * gV * gL / (4.0f32 * nDotV * nDotL + 1e-4f32)
-					let rad = att * nDotL
-					outR += lights.ptR[pi] * rad * ((1.0f32 - fr) * brKdPi + fr * specScale)
-					outG += lights.ptG[pi] * rad * ((1.0f32 - fg) * bgKdPi + fg * specScale)
-					outB += lights.ptB[pi] * rad * ((1.0f32 - fb) * bbKdPi + fb * specScale)
-				}
+		for pi < ptCount {
+			// SAFETY: pi < ptCount; pt*Ptr pinned for >= ptCount elems.
+			let c = unsafe {
+				EvalPbrPointFlat(
+					brKdPi,
+					bgKdPi,
+					bbKdPi,
+					f0r,
+					f0g,
+					f0b,
+					mKs,
+					mOmk,
+					mA2,
+					mA2m1,
+					nDotV,
+					gV,
+					wx,
+					wy,
+					wz,
+					nx,
+					ny,
+					nz,
+					vdx,
+					vdy,
+					vdz,
+					ptPxPtr[pi],
+					ptPyPtr[pi],
+					ptPzPtr[pi],
+					ptRPtr[pi],
+					ptGPtr[pi],
+					ptBPtr[pi],
+					ptRangePtr[pi],
+					ptRangeSqPtr[pi],
+					ptInvRangePtr[pi]
+				)
 			}
+			outR += c.0
+			outG += c.1
+			outB += c.2
 			pi += 1
 		}
-		if lights.hasHemi {
+		if hasHemi {
 			let hw = ClampF32(ny * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
-			outR += br * mat.kdBase * (lights.hemiGndR + lights.hemiDiffR * hw)
-			outG += bg * mat.kdBase * (lights.hemiGndG + lights.hemiDiffG * hw)
-			outB += bb * mat.kdBase * (lights.hemiGndB + lights.hemiDiffB * hw)
+			outR += br * mKd * (hGndR + hDifR * hw)
+			outG += bg * mKd * (hGndG + hDifG * hw)
+			outB += bb * mKd * (hGndB + hDifB * hw)
 		}
 	}
 
-	if lights.fogKind != 0i32 {
+	if fogKind != 0i32 {
 		let vDist = if vDistSq > 1e-12f32 {
 			vDistSq * invV
 		} else {
 			0.0f32
 		}
-		let fogged = ApplyFogFast(outR, outG, outB, vDist, var lights)
+		let fogged = ApplyFogFlat(outR, outG, outB, vDist, fogKind, fogStart, fogInvSpan, fogDensity, fogR, fogG, fogB)
 		return PackRgbaFastF32(fogged.0, fogged.1, fogged.2, ba)
 	}
 	PackRgbaFastF32(outR, outG, outB, ba)

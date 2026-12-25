@@ -1,0 +1,498 @@
+//! Heap-resident reusable `^PreparedMaterial` and `^PreparedFrameLights` helpers.
+//! Allocated once on `SoftRenderer3d` and updated in-place per frame / per draw call
+//! (`0 B / 0 allocs/op`) to eliminate Lin 0.21.3 `>64B` value-struct `LowerFieldExpr` memcpys.
+
+import core.math
+
+fun NewEmptyPreparedMaterial() -> ^PreparedMaterial {
+	box PreparedMaterial{
+		kind: 0i32
+		br: 1.0f32
+		bg: 1.0f32
+		bb: 1.0f32
+		ba: 1.0f32
+		sr: 0.0f32
+		sg: 0.0f32
+		sb: 0.0f32
+		shininess: 1.0f32
+		shininessInt: 1
+		hasSpecular: false
+		metal: 0.0f32
+		rough: 1.0f32
+		alpha2: 1.0f32
+		alpha2Minus1: 0.0f32
+		kdBase: 1.0f32
+		kSmith: 0.5f32
+		oneMinusKSmith: 0.5f32
+		ambientFactor: 1.0f32
+		f0r: 0.04f32
+		f0g: 0.04f32
+		f0b: 0.04f32
+		oneMinusF0r: 0.96f32
+		oneMinusF0g: 0.96f32
+		oneMinusF0b: 0.96f32
+		texIndex: -1
+		hasTexture: false
+		texW: 0
+		texH: 0
+		texWf: 0.0f32
+		texHf: 0.0f32
+		texWm1f: 0.0f32
+		texHm1f: 0.0f32
+		texRepeat: false
+		texBilinear: false
+	}
+}
+
+fun UpdatePreparedMaterialRef(
+	dst: ^PreparedMaterial,
+	mat: Material3d,
+	textures: List[Texture3d],
+	enableBilinear: Bool
+) {
+	var kind: I32 = 0i32
+	var br: F32 = 1.0f32
+	var bg: F32 = 1.0f32
+	var bb: F32 = 1.0f32
+	var ba: F32 = 1.0f32
+	var sr: F32 = 0.0f32
+	var sg: F32 = 0.0f32
+	var sb: F32 = 0.0f32
+	var shininess: F32 = 1.0f32
+	var metal: F32 = 0.0f32
+	var rough: F32 = 1.0f32
+	var texIdx: I32 = -1i32
+	match mat {
+		.Unlit{ color: col; baseColorTexture: ti } => {
+			kind = 0i32
+			br = col.x as F32
+			bg = col.y as F32
+			bb = col.z as F32
+			ba = col.w as F32
+			texIdx = ti
+		}
+		.BlinnPhong{ baseColor: col; specularColor: specCol; shininess: sh; baseColorTexture: ti } => {
+			kind = 1i32
+			br = col.x as F32
+			bg = col.y as F32
+			bb = col.z as F32
+			ba = col.w as F32
+			sr = specCol.x as F32
+			sg = specCol.y as F32
+			sb = specCol.z as F32
+			shininess = if sh > 1.0f32 { sh } else { 1.0f32 }
+			texIdx = ti
+		}
+		.PbrLite{ baseColor: col; metallic: metIn; roughness: roughIn; baseColorTexture: ti } => {
+			kind = 2i32
+			br = col.x as F32
+			bg = col.y as F32
+			bb = col.z as F32
+			ba = col.w as F32
+			metal = ClampF32(metIn, 0.0f32, 1.0f32)
+			rough = ClampF32(roughIn, 0.045f32, 1.0f32)
+			texIdx = ti
+		}
+	}
+	let a = rough * rough
+	let a2 = a * a
+	let kdBase = 1.0f32 - metal
+	let r1 = rough + 1.0f32
+	let kSmith = r1 * r1 * 0.125f32
+	let f0r = 0.04f32 + (br - 0.04f32) * metal
+	let f0g = 0.04f32 + (bg - 0.04f32) * metal
+	let f0b = 0.04f32 + (bb - 0.04f32) * metal
+	let ambFac = if kind == 2i32 {
+		0.35f32 + 0.65f32 * kdBase
+	} else {
+		1.0f32
+	}
+
+	var hasTex = false
+	var tIndex: I64 = -1
+	var tw: I64 = 0
+	var th: I64 = 0
+	var twf: F32 = 0.0f32
+	var thf: F32 = 0.0f32
+	var twm1f: F32 = 0.0f32
+	var thm1f: F32 = 0.0f32
+	var trep = false
+	var tbil = false
+	if texIdx >= 0 && texIdx as I64 < textures.Len() {
+		let tex = textures[texIdx as I64]
+		if tex.width > 0 && tex.height > 0 && tex.pixels.Len() >= tex.width * tex.height {
+			hasTex = true
+			tIndex = texIdx as I64
+			tw = tex.width
+			th = tex.height
+			twf = tw as F32
+			thf = th as F32
+			twm1f = (tw - 1) as F32
+			thm1f = (th - 1) as F32
+			trep = tex.repeatWrap
+			tbil = enableBilinear && tex.linearFilter && !(tw == 1 && th == 1)
+		}
+	}
+
+	let shIntCandidate = (shininess + 0.5f32) as I64
+	let shininessInt = if shIntCandidate >= 1 && shIntCandidate <= 256 && math.Abs((shininess - shIntCandidate as F32) as F64) < 1e-4 {
+		shIntCandidate
+	} else {
+		-1
+	}
+
+	dst.kind = kind
+	dst.br = br
+	dst.bg = bg
+	dst.bb = bb
+	dst.ba = ba
+	dst.sr = sr
+	dst.sg = sg
+	dst.sb = sb
+	dst.shininess = shininess
+	dst.shininessInt = shininessInt
+	dst.hasSpecular = sr > 0.0f32 || sg > 0.0f32 || sb > 0.0f32
+	dst.metal = metal
+	dst.rough = rough
+	dst.alpha2 = a2
+	dst.alpha2Minus1 = a2 - 1.0f32
+	dst.kdBase = kdBase
+	dst.kSmith = kSmith
+	dst.oneMinusKSmith = 1.0f32 - kSmith
+	dst.ambientFactor = ambFac
+	dst.f0r = f0r
+	dst.f0g = f0g
+	dst.f0b = f0b
+	dst.oneMinusF0r = 1.0f32 - f0r
+	dst.oneMinusF0g = 1.0f32 - f0g
+	dst.oneMinusF0b = 1.0f32 - f0b
+	dst.texIndex = tIndex
+	dst.hasTexture = hasTex
+	dst.texW = tw
+	dst.texH = th
+	dst.texWf = twf
+	dst.texHf = thf
+	dst.texWm1f = twm1f
+	dst.texHm1f = thm1f
+	dst.texRepeat = trep
+	dst.texBilinear = tbil
+}
+
+fun CopyPreparedMaterialToRef(dst: ^PreparedMaterial, var src: PreparedMaterial) {
+	dst.kind = src.kind
+	dst.br = src.br
+	dst.bg = src.bg
+	dst.bb = src.bb
+	dst.ba = src.ba
+	dst.sr = src.sr
+	dst.sg = src.sg
+	dst.sb = src.sb
+	dst.shininess = src.shininess
+	dst.shininessInt = src.shininessInt
+	dst.hasSpecular = src.hasSpecular
+	dst.metal = src.metal
+	dst.rough = src.rough
+	dst.alpha2 = src.alpha2
+	dst.alpha2Minus1 = src.alpha2Minus1
+	dst.kdBase = src.kdBase
+	dst.kSmith = src.kSmith
+	dst.oneMinusKSmith = src.oneMinusKSmith
+	dst.ambientFactor = src.ambientFactor
+	dst.f0r = src.f0r
+	dst.f0g = src.f0g
+	dst.f0b = src.f0b
+	dst.oneMinusF0r = src.oneMinusF0r
+	dst.oneMinusF0g = src.oneMinusF0g
+	dst.oneMinusF0b = src.oneMinusF0b
+	dst.texIndex = src.texIndex
+	dst.hasTexture = src.hasTexture
+	dst.texW = src.texW
+	dst.texH = src.texH
+	dst.texWf = src.texWf
+	dst.texHf = src.texHf
+	dst.texWm1f = src.texWm1f
+	dst.texHm1f = src.texHm1f
+	dst.texRepeat = src.texRepeat
+	dst.texBilinear = src.texBilinear
+}
+
+fun NewPreparedFrameLightsRef() -> ^PreparedFrameLights {
+	box PreparedFrameLights{
+		ambientR: 0.0f32
+		ambientG: 0.0f32
+		ambientB: 0.0f32
+		fogKind: 0i32
+		fogStart: 0.0f32
+		fogInvSpan: 0.0f32
+		fogDensity: 0.0f32
+		fogR: 0.0f32
+		fogG: 0.0f32
+		fogB: 0.0f32
+		hasDir0: false
+		dir0Lx: 0.0f32
+		dir0Ly: 1.0f32
+		dir0Lz: 0.0f32
+		dir0R: 0.0f32
+		dir0G: 0.0f32
+		dir0B: 0.0f32
+		dir0CastShadow: false
+		dirCount: 0
+		dirLx: []
+		dirLy: []
+		dirLz: []
+		dirR: []
+		dirG: []
+		dirB: []
+		dirCastShadow: []
+		ptCount: 0
+		ptPx: []
+		ptPy: []
+		ptPz: []
+		ptR: []
+		ptG: []
+		ptB: []
+		ptRange: []
+		ptRangeSq: []
+		ptInvRange: []
+		hasHemi: false
+		hemiGndR: 0.0f32
+		hemiGndG: 0.0f32
+		hemiGndB: 0.0f32
+		hemiDiffR: 0.0f32
+		hemiDiffG: 0.0f32
+		hemiDiffB: 0.0f32
+	}
+}
+
+fun UpdatePreparedFrameLightsRef(lights: ^PreparedFrameLights, scene: Scene3d, enableFog: Bool) {
+	lights.ambientR = scene.ambientColor.x as F32
+	lights.ambientG = scene.ambientColor.y as F32
+	lights.ambientB = scene.ambientColor.z as F32
+
+	lights.fogKind = 0i32
+	lights.fogStart = 0.0f32
+	lights.fogInvSpan = 0.0f32
+	lights.fogDensity = 0.0f32
+	lights.fogR = scene.fog.color.x as F32
+	lights.fogG = scene.fog.color.y as F32
+	lights.fogB = scene.fog.color.z as F32
+	if enableFog {
+		match scene.fog.mode {
+			.None => {}
+			.Linear{ start: st; end: en } => {
+				if en > st {
+					lights.fogKind = 1i32
+					lights.fogStart = st
+					lights.fogInvSpan = 1.0f32 / (en - st)
+				}
+			}
+			.Exponential{ density: den } => {
+				lights.fogKind = 2i32
+				lights.fogDensity = den
+			}
+		}
+	}
+
+	var dirLx = lights.dirLx
+	var dirLy = lights.dirLy
+	var dirLz = lights.dirLz
+	var dirR = lights.dirR
+	var dirG = lights.dirG
+	var dirB = lights.dirB
+	var dirCastShadow = lights.dirCastShadow
+	dirLx.Clear()
+	dirLy.Clear()
+	dirLz.Clear()
+	dirR.Clear()
+	dirG.Clear()
+	dirB.Clear()
+	dirCastShadow.Clear()
+
+	var ptPx = lights.ptPx
+	var ptPy = lights.ptPy
+	var ptPz = lights.ptPz
+	var ptR = lights.ptR
+	var ptG = lights.ptG
+	var ptB = lights.ptB
+	var ptRange = lights.ptRange
+	var ptRangeSq = lights.ptRangeSq
+	var ptInvRange = lights.ptInvRange
+	ptPx.Clear()
+	ptPy.Clear()
+	ptPz.Clear()
+	ptR.Clear()
+	ptG.Clear()
+	ptB.Clear()
+	ptRange.Clear()
+	ptRangeSq.Clear()
+	ptInvRange.Clear()
+
+	var hasDir0 = false
+	var dir0Lx: F32 = 0.0f32
+	var dir0Ly: F32 = 1.0f32
+	var dir0Lz: F32 = 0.0f32
+	var dir0R: F32 = 0.0f32
+	var dir0G: F32 = 0.0f32
+	var dir0B: F32 = 0.0f32
+	var dir0CastShadow = false
+	var dirCount: I64 = 0
+	var ptCount: I64 = 0
+	var hasHemi = false
+	var hemiGndR: F32 = 0.0f32
+	var hemiGndG: F32 = 0.0f32
+	var hemiGndB: F32 = 0.0f32
+	var hemiDiffR: F32 = 0.0f32
+	var hemiDiffG: F32 = 0.0f32
+	var hemiDiffB: F32 = 0.0f32
+
+	var li: I64 = 0
+	for li < scene.lights.Len() {
+		match scene.lights[li] {
+			.Directional{ direction: d; color: lc; intensity: inten; castShadow: cs } => {
+				let dl = d.Normalize()
+				let lx = -(dl.x as F32)
+				let ly = -(dl.y as F32)
+				let lz = -(dl.z as F32)
+				let lr = lc.x as F32 * inten
+				let lg = lc.y as F32 * inten
+				let lb = lc.z as F32 * inten
+				if !hasDir0 {
+					hasDir0 = true
+					dir0Lx = lx
+					dir0Ly = ly
+					dir0Lz = lz
+					dir0R = lr
+					dir0G = lg
+					dir0B = lb
+					dir0CastShadow = cs
+				}
+				dirLx.Push(lx)
+				dirLy.Push(ly)
+				dirLz.Push(lz)
+				dirR.Push(lr)
+				dirG.Push(lg)
+				dirB.Push(lb)
+				dirCastShadow.Push(cs)
+				dirCount += 1
+			}
+			.Point{ position: lp; color: lc; intensity: inten; range: rng } => {
+				ptPx.Push(lp.x as F32)
+				ptPy.Push(lp.y as F32)
+				ptPz.Push(lp.z as F32)
+				ptR.Push(lc.x as F32 * inten)
+				ptG.Push(lc.y as F32 * inten)
+				ptB.Push(lc.z as F32 * inten)
+				ptRange.Push(rng)
+				ptRangeSq.Push(if rng > 0.0f32 { rng * rng } else { 0.0f32 })
+				ptInvRange.Push(if rng > 0.0f32 { 1.0f32 / rng } else { 0.0f32 })
+				ptCount += 1
+			}
+			.Hemisphere{ skyColor: sky; groundColor: gnd; intensity: inten } => {
+				hasHemi = true
+				hemiGndR += gnd.x as F32 * inten
+				hemiGndG += gnd.y as F32 * inten
+				hemiGndB += gnd.z as F32 * inten
+				hemiDiffR += (sky.x - gnd.x) as F32 * inten
+				hemiDiffG += (sky.y - gnd.y) as F32 * inten
+				hemiDiffB += (sky.z - gnd.z) as F32 * inten
+			}
+		}
+		li += 1
+	}
+
+	lights.hasDir0 = hasDir0
+	lights.dir0Lx = dir0Lx
+	lights.dir0Ly = dir0Ly
+	lights.dir0Lz = dir0Lz
+	lights.dir0R = dir0R
+	lights.dir0G = dir0G
+	lights.dir0B = dir0B
+	lights.dir0CastShadow = dir0CastShadow
+	lights.dirCount = dirCount
+	lights.dirLx = dirLx
+	lights.dirLy = dirLy
+	lights.dirLz = dirLz
+	lights.dirR = dirR
+	lights.dirG = dirG
+	lights.dirB = dirB
+	lights.dirCastShadow = dirCastShadow
+	lights.ptCount = ptCount
+	lights.ptPx = ptPx
+	lights.ptPy = ptPy
+	lights.ptPz = ptPz
+	lights.ptR = ptR
+	lights.ptG = ptG
+	lights.ptB = ptB
+	lights.ptRange = ptRange
+	lights.ptRangeSq = ptRangeSq
+	lights.ptInvRange = ptInvRange
+	lights.hasHemi = hasHemi
+	lights.hemiGndR = hemiGndR
+	lights.hemiGndG = hemiGndG
+	lights.hemiGndB = hemiGndB
+	lights.hemiDiffR = hemiDiffR
+	lights.hemiDiffG = hemiDiffG
+	lights.hemiDiffB = hemiDiffB
+}
+
+fun CopyPreparedFrameLightsToRef(dst: ^PreparedFrameLights, var src: PreparedFrameLights) {
+	dst.ambientR = src.ambientR
+	dst.ambientG = src.ambientG
+	dst.ambientB = src.ambientB
+	dst.fogKind = src.fogKind
+	dst.fogStart = src.fogStart
+	dst.fogInvSpan = src.fogInvSpan
+	dst.fogDensity = src.fogDensity
+	dst.fogR = src.fogR
+	dst.fogG = src.fogG
+	dst.fogB = src.fogB
+	dst.hasDir0 = src.hasDir0
+	dst.dir0Lx = src.dir0Lx
+	dst.dir0Ly = src.dir0Ly
+	dst.dir0Lz = src.dir0Lz
+	dst.dir0R = src.dir0R
+	dst.dir0G = src.dir0G
+	dst.dir0B = src.dir0B
+	dst.dir0CastShadow = src.dir0CastShadow
+	dst.dirCount = src.dirCount
+	dst.dirLx = src.dirLx
+	dst.dirLy = src.dirLy
+	dst.dirLz = src.dirLz
+	dst.dirR = src.dirR
+	dst.dirG = src.dirG
+	dst.dirB = src.dirB
+	dst.dirCastShadow = src.dirCastShadow
+	dst.ptCount = src.ptCount
+	dst.ptPx = src.ptPx
+	dst.ptPy = src.ptPy
+	dst.ptPz = src.ptPz
+	dst.ptR = src.ptR
+	dst.ptG = src.ptG
+	dst.ptB = src.ptB
+	dst.ptRange = src.ptRange
+	dst.ptRangeSq = src.ptRangeSq
+	dst.ptInvRange = src.ptInvRange
+	dst.hasHemi = src.hasHemi
+	dst.hemiGndR = src.hemiGndR
+	dst.hemiGndG = src.hemiGndG
+	dst.hemiGndB = src.hemiGndB
+	dst.hemiDiffR = src.hemiDiffR
+	dst.hemiDiffG = src.hemiDiffG
+	dst.hemiDiffB = src.hemiDiffB
+}
+
+fun HasAnyShadowCasterRef(lights: ^PreparedFrameLights) -> Bool {
+	if lights.dir0CastShadow {
+		return true
+	}
+	let cs = lights.dirCastShadow
+	let n = lights.dirCount
+	var i: I64 = 1
+	for i < n {
+		if cs[i] {
+			return true
+		}
+		i += 1
+	}
+	false
+}

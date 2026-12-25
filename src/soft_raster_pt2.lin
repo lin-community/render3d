@@ -1,0 +1,353 @@
+//! Tiny `@NoGC` scanline loops for `fastMode == 6/7` (1 dir + 1..2 pt + optional hemi/fog).
+//! Delegates shading to compact 16-arg `ShadeBlinnPt2Raw` / `ShadePbrPt2Raw` (`soft_shade_raw.lin`)
+//! to keep inner scanline vreg count minimal.
+
+@file:NoGC
+
+@NoGC
+fun RasterizeBlinnDirPt2LoopNoGc(
+	ctx: ^DrawShaderCtx,
+	cPtr: *F32,
+	dPtr: *F32,
+	sPtr: *F32,
+	bPtr: *U32,
+	texPtr: *U32,
+	ax: F32,
+	ay: F32,
+	az: F32,
+	invWa: F32,
+	bx: F32,
+	by: F32,
+	bz: F32,
+	cx: F32,
+	cy: F32,
+	cz: F32,
+	dInvWba: F32,
+	dInvWca: F32,
+	awx: F32,
+	awy: F32,
+	awz: F32,
+	dWxBa: F32,
+	dWyBa: F32,
+	dWzBa: F32,
+	dWxCa: F32,
+	dWyCa: F32,
+	dWzCa: F32,
+	anx: F32,
+	any: F32,
+	anz: F32,
+	dNxBa: F32,
+	dNyBa: F32,
+	dNzBa: F32,
+	dNxCa: F32,
+	dNyCa: F32,
+	dNzCa: F32,
+	au: F32,
+	av: F32,
+	dUBa: F32,
+	dVBa: F32,
+	dUCa: F32,
+	dVCa: F32,
+	alsx: F32,
+	alsy: F32,
+	alsz: F32,
+	dLsxBa: F32,
+	dLsyBa: F32,
+	dLszBa: F32,
+	dLsxCa: F32,
+	dLsyCa: F32,
+	dLszCa: F32,
+	invArea: F32,
+	tl0: Bool,
+	tl1: Bool,
+	tl2: Bool,
+	minXi: I64,
+	maxXi: I64,
+	minYi: I64,
+	maxYi: I64
+) -> I64 {
+	let w = ctx.w
+	let stride = ctx.stride
+	let flags = PackShaderFlags(ctx)
+	let texWH = PackTexWH(ctx)
+	let e0Dx = cy - by
+	let e0Dy = bx - cx
+	let e1Dx = ay - cy
+	let e1Dy = cx - ax
+	let e2Dx = by - ay
+	let e2Dy = ax - bx
+	let dzDx = (e0Dx * az + e1Dx * bz + e2Dx * cz) * invArea
+	let dzDy = (e0Dy * az + e1Dy * bz + e2Dy * cz) * invArea
+	let pxStart = minXi as F32 + 0.5f32
+	let pyStart = minYi as F32 + 0.5f32
+	var rowE0 = EdgeFn(bx, by, cx, cy, pxStart, pyStart)
+	var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, pyStart)
+	var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, pyStart)
+	var rowZ = (rowE0 * az + rowE1 * bz + rowE2 * cz) * invArea
+	var pxShaded: I64 = 0
+	var y = minYi
+	for y <= maxYi {
+		var w0 = rowE0
+		var w1 = rowE1
+		var w2 = rowE2
+		var z = rowZ
+		let rowOff = y * w
+		let dstRow = y * stride
+		var entered = false
+		var x = minXi
+		for x <= maxXi {
+			let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
+			let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
+			let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
+			if in0 && in1 && in2 {
+				entered = true
+				let dIdx = rowOff + x
+				// SAFETY: x in [0, w), y in [0, h), dPtr pinned for w * h elems.
+				if z >= 0.0f32 && z <= 1.0f32 && z < unsafe { dPtr[dIdx] } {
+					let l1 = w1 * invArea
+					let l2 = w2 * invArea
+					let invWp = invWa + l1 * dInvWba + l2 * dInvWca
+					if invWp > 1e-12f32 {
+						let wp = 1.0f32 / invWp
+						let uu = if (flags & SF_NEED_UV) != 0 {
+							(au + l1 * dUBa + l2 * dUCa) * wp
+						} else {
+							0.0f32
+						}
+						let vv = if (flags & SF_NEED_UV) != 0 {
+							(av + l1 * dVBa + l2 * dVCa) * wp
+						} else {
+							0.0f32
+						}
+						let lsx = if (flags & SF_NEED_SH) != 0 {
+							(alsx + l1 * dLsxBa + l2 * dLsxCa) * wp
+						} else {
+							-1.0f32
+						}
+						let lsy = if (flags & SF_NEED_SH) != 0 {
+							(alsy + l1 * dLsyBa + l2 * dLsyCa) * wp
+						} else {
+							-1.0f32
+						}
+						let lsz = if (flags & SF_NEED_SH) != 0 {
+							(alsz + l1 * dLszBa + l2 * dLszCa) * wp
+						} else {
+							0.0f32
+						}
+						let shaded = ShadeBlinnPt2Raw(
+							cPtr,
+							texPtr,
+							sPtr,
+							flags,
+							texWH,
+							(awx + l1 * dWxBa + l2 * dWxCa) * wp,
+							(awy + l1 * dWyBa + l2 * dWyCa) * wp,
+							(awz + l1 * dWzBa + l2 * dWzCa) * wp,
+							(anx + l1 * dNxBa + l2 * dNxCa) * wp,
+							(any + l1 * dNyBa + l2 * dNyCa) * wp,
+							(anz + l1 * dNzBa + l2 * dNzCa) * wp,
+							uu,
+							vv,
+							lsx,
+							lsy,
+							lsz
+						)
+						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
+						unsafe {
+							bPtr[dstRow + x] = shaded
+							dPtr[dIdx] = z
+						}
+						pxShaded += 1
+					}
+				}
+			} else if entered {
+				break
+			}
+			w0 += e0Dx
+			w1 += e1Dx
+			w2 += e2Dx
+			z += dzDx
+			x += 1
+		}
+		rowE0 += e0Dy
+		rowE1 += e1Dy
+		rowE2 += e2Dy
+		rowZ += dzDy
+		y += 1
+	}
+	pxShaded
+}
+
+@NoGC
+fun RasterizePbrDirPt2LoopNoGc(
+	ctx: ^DrawShaderCtx,
+	cPtr: *F32,
+	dPtr: *F32,
+	sPtr: *F32,
+	bPtr: *U32,
+	texPtr: *U32,
+	ax: F32,
+	ay: F32,
+	az: F32,
+	invWa: F32,
+	bx: F32,
+	by: F32,
+	bz: F32,
+	cx: F32,
+	cy: F32,
+	cz: F32,
+	dInvWba: F32,
+	dInvWca: F32,
+	awx: F32,
+	awy: F32,
+	awz: F32,
+	dWxBa: F32,
+	dWyBa: F32,
+	dWzBa: F32,
+	dWxCa: F32,
+	dWyCa: F32,
+	dWzCa: F32,
+	anx: F32,
+	any: F32,
+	anz: F32,
+	dNxBa: F32,
+	dNyBa: F32,
+	dNzBa: F32,
+	dNxCa: F32,
+	dNyCa: F32,
+	dNzCa: F32,
+	au: F32,
+	av: F32,
+	dUBa: F32,
+	dVBa: F32,
+	dUCa: F32,
+	dVCa: F32,
+	alsx: F32,
+	alsy: F32,
+	alsz: F32,
+	dLsxBa: F32,
+	dLsyBa: F32,
+	dLszBa: F32,
+	dLsxCa: F32,
+	dLsyCa: F32,
+	dLszCa: F32,
+	invArea: F32,
+	tl0: Bool,
+	tl1: Bool,
+	tl2: Bool,
+	minXi: I64,
+	maxXi: I64,
+	minYi: I64,
+	maxYi: I64
+) -> I64 {
+	let w = ctx.w
+	let stride = ctx.stride
+	let flags = PackShaderFlags(ctx)
+	let texWH = PackTexWH(ctx)
+	let e0Dx = cy - by
+	let e0Dy = bx - cx
+	let e1Dx = ay - cy
+	let e1Dy = cx - ax
+	let e2Dx = by - ay
+	let e2Dy = ax - bx
+	let dzDx = (e0Dx * az + e1Dx * bz + e2Dx * cz) * invArea
+	let dzDy = (e0Dy * az + e1Dy * bz + e2Dy * cz) * invArea
+	let pxStart = minXi as F32 + 0.5f32
+	let pyStart = minYi as F32 + 0.5f32
+	var rowE0 = EdgeFn(bx, by, cx, cy, pxStart, pyStart)
+	var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, pyStart)
+	var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, pyStart)
+	var rowZ = (rowE0 * az + rowE1 * bz + rowE2 * cz) * invArea
+	var pxShaded: I64 = 0
+	var y = minYi
+	for y <= maxYi {
+		var w0 = rowE0
+		var w1 = rowE1
+		var w2 = rowE2
+		var z = rowZ
+		let rowOff = y * w
+		let dstRow = y * stride
+		var entered = false
+		var x = minXi
+		for x <= maxXi {
+			let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
+			let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
+			let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
+			if in0 && in1 && in2 {
+				entered = true
+				let dIdx = rowOff + x
+				// SAFETY: x in [0, w), y in [0, h), dPtr pinned for w * h elems.
+				if z >= 0.0f32 && z <= 1.0f32 && z < unsafe { dPtr[dIdx] } {
+					let l1 = w1 * invArea
+					let l2 = w2 * invArea
+					let invWp = invWa + l1 * dInvWba + l2 * dInvWca
+					if invWp > 1e-12f32 {
+						let wp = 1.0f32 / invWp
+						let uu = if (flags & SF_NEED_UV) != 0 {
+							(au + l1 * dUBa + l2 * dUCa) * wp
+						} else {
+							0.0f32
+						}
+						let vv = if (flags & SF_NEED_UV) != 0 {
+							(av + l1 * dVBa + l2 * dVCa) * wp
+						} else {
+							0.0f32
+						}
+						let lsx = if (flags & SF_NEED_SH) != 0 {
+							(alsx + l1 * dLsxBa + l2 * dLsxCa) * wp
+						} else {
+							-1.0f32
+						}
+						let lsy = if (flags & SF_NEED_SH) != 0 {
+							(alsy + l1 * dLsyBa + l2 * dLsyCa) * wp
+						} else {
+							-1.0f32
+						}
+						let lsz = if (flags & SF_NEED_SH) != 0 {
+							(alsz + l1 * dLszBa + l2 * dLszCa) * wp
+						} else {
+							0.0f32
+						}
+						let shaded = ShadePbrPt2Raw(
+							cPtr,
+							texPtr,
+							sPtr,
+							flags,
+							texWH,
+							(awx + l1 * dWxBa + l2 * dWxCa) * wp,
+							(awy + l1 * dWyBa + l2 * dWyCa) * wp,
+							(awz + l1 * dWzBa + l2 * dWzCa) * wp,
+							(anx + l1 * dNxBa + l2 * dNxCa) * wp,
+							(any + l1 * dNyBa + l2 * dNyCa) * wp,
+							(anz + l1 * dNzBa + l2 * dNzCa) * wp,
+							uu,
+							vv,
+							lsx,
+							lsy,
+							lsz
+						)
+						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
+						unsafe {
+							bPtr[dstRow + x] = shaded
+							dPtr[dIdx] = z
+						}
+						pxShaded += 1
+					}
+				}
+			} else if entered {
+				break
+			}
+			w0 += e0Dx
+			w1 += e1Dx
+			w2 += e2Dx
+			z += dzDx
+			x += 1
+		}
+		rowE0 += e0Dy
+		rowE1 += e1Dy
+		rowE2 += e2Dy
+		rowZ += dzDy
+		y += 1
+	}
+	pxShaded
+}

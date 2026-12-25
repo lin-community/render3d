@@ -71,25 +71,26 @@ lin test --no-cache -v .
 lin test --no-cache --race -v .
 ```
 
-## Performance Baselines (`0.1.0` → `0.1.1`)
+## Performance Baselines (`0.1.0` → `0.1.2`)
 
-Measured with `lin bench 0.21.3` on `aarch64-macos` (`--samples 5 --warmup 50ms --time 200ms`):
+Measured with `lin bench 0.21.3` on `aarch64-macos` (`--samples 5 --warmup 50ms --time 200ms`). Note: the `0.1.2` run executed under elevated background load (`load avg 8.89–12.88`); low-load `0.1.1` medians are noted for comparison.
 
-| Benchmark | Before (`0.1.0`) | After (`0.1.1`) | Speedup | Variance | Allocs / op (`0.1.1`) | Notes |
+| Benchmark | Before (`0.1.0`) | `0.1.2` (load `8.89–12.88`) | Speedup vs `0.1.0` | Variance | Allocs / op (`0.1.2`) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `2.0 ms` | **`4.10x`** | `±4.5%` | `9 B / 0` | Textured Blinn-Phong cube, 320x180 |
-| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `4.4 ms` | **`5.64x`** | `±0.0%` | `9 B / 0` | PBR-Lite sphere + floor + 256x256 shadow map |
-| `BenchSoftRenderSphereShadow640x360` | `99.8 ms` (`0.1.1` initial) | `17.4 ms` | **`5.74x`** | `±0.2%` | `0 B / 0` | PBR-Lite sphere + floor + 512x512 shadow map (3x3 PCF) |
-| `BenchBvhRaycast1000Rays` | `1.8 ms` | `1.8 ms` | `1.00x` | `±0.3%` | `297.0 KB / 2001` | 1,000 mixed rays against 2k-tri sphere BVH |
-| `BenchApplySkinning1000Verts` | `87.3 µs` | `86.7 µs` | `1.01x` | `±0.1%` | `0 B / 0` | 64-joint LBS skinning over 1,000 vertices |
-| `BenchTransformVerticesSimd4096` | `21.1 µs` | `22.0 µs` | `0.96x` | `±0.6%` | `0 B / 0` | 4,096 vertices SoA clip-space transform |
+| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `2.3 ms` | **`3.57x`** | `±3.7%` | `7 B / 0` | Textured Blinn-Phong cube, 320x180 (`2.0 ms` in `0.1.1` low-load) |
+| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `6.0 ms` | **`4.13x`** | `±5.4%` | `0 B / 0` | PBR-Lite sphere + floor + 256x256 shadow map (`4.4 ms` in `0.1.1` low-load) |
+| `BenchSoftRenderSphereShadow640x360` | `99.8 ms` (`0.1.1` initial) | `21.7 ms` | **`4.60x`** | `±3.3%` | `0 B / 0` | PBR-Lite sphere + floor + 512x512 shadow map, 3x3 PCF (`17.4 ms` in `0.1.1` low-load) |
+| `BenchSoftRenderSceneMultiLightFog640x360` | `82.8 ms` (pre-compact split) | `76.0 ms` | **`1.09x`** | `±7.4%` | `0 B / 0` | 1 Dir + 2 Point + 1 Hemi + Linear Fog + 512x512 PCF shadow (`~60.9 ms` normalized) |
+| `BenchBvhRaycast1000Rays` | `1.8 ms` | `2.1 ms` | `0.86x` | `±3.3%` | `296.3 KB / 1996` | 1,000 mixed rays against 2k-tri sphere BVH |
+| `BenchApplySkinning1000Verts` | `87.3 µs` | `128.1 µs` | `0.68x` | `±3.6%` | `0 B / 0` | 64-joint LBS skinning over 1,000 vertices (`86.5 µs` low-load) |
+| `BenchTransformVerticesSimd4096` | `21.1 µs` | `31.0 µs` | `0.68x` | `±2.0%` | `0 B / 0` | 4,096 vertices SoA clip-space transform (`23.0 µs` low-load) |
 
-`0.1.1` achieves `4.10x`–`5.74x` faster software rendering with `0 allocs/op` on steady-state frames via:
-- Pre-unpacked `PreparedFrameLights`, `PreparedMaterial`, `PreparedShadowMatF32`, and reusable `^DrawShaderCtx` (`soft_prep.lin`, `soft_ctx.lin`).
-- Clip-bypass + early near/degenerate/backface/screen-bounds culling before `LoadClipVert` / `LoadShadowVert` (`soft_draw_mesh.lin`, `soft_raster.lin`, `soft_shadow.lin`).
-- `@NoGC` mode-specialized scanline loops (`RasterizeSolidUnlitLoopNoGc`, `RasterizeBlinnDirLoopNoGc`, `RasterizePbrDirLoopNoGc`) hoisting all context scalars out of pixel loops (`soft_raster_loops.lin`, `soft_raster_color.lin`).
-- Flat-scalar `@NoGC` shading kernels with `FastInvSqrtF32` (2-iter Newton via `core.mem.BitCast`, `<1e-6` error), `FastPowIntF32`, pure-`F32` `WrapUvCoord`, vertex-interpolated orthographic shadow coordinates, and `fixed` raw pointer depth/shadow/texture reads (`soft_shade_dir.lin`).
-- Differential parity verified in `soft_opt_diff_test.lin` over 240 random triangles vs reference `ShadeFragment` (`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left zero cracks, Early-Z depth match).
+`0.1.2` builds on `0.1.1`'s `fastMode 0/1/2` flat-scalar `@NoGC` rasterizer (kept untouched in `soft_raster_loops.lin`) to eliminate `>64B` value-struct `LowerFieldExpr` memcpys in real-world multi-light / hemisphere / fog scenes at `0 allocs/op`:
+- Heap-resident `prepMatRef: ^PreparedMaterial` and `frameLightsRef: ^PreparedFrameLights` allocated once in `SoftRenderer3d.New()` and updated in-place per frame/draw (`soft_prep_ref.lin`, `soft_ctx.lin`).
+- Reusable `ctxF32: List[F32]` (`CF_COUNT = 63`) pinned once per draw call to `*F32` (`soft_ctx_f32.lin`) so compact 16-arg `@NoGC` `RawLoad` shaders read constants directly from L1 cache without live FP register spill (`soft_shade_hf_raw.lin`, `soft_shade_pt2_raw.lin`).
+- Extended specialized `@NoGC` scanline modes with tiny inner loops: `fastMode 4/5` = `1 Dir + optional Hemi + optional Fog` (`soft_raster_hf.lin`) and `fastMode 6/7` = `1 Dir + 1..2 Point + optional Hemi + optional Fog` (`soft_raster_pt2.lin`), looping over contiguous 9-float point-light entries (`CF_P0PX + pi * 9`) and isolating `math.Exp` inside cold helper `EvalExpFogF32`.
+- Converted `fastMode == 3` fallback (`soft_raster_general.lin`, `soft_shade_fast.lin`, `soft_shade_fast_api.lin`, dispatched via `soft_raster_dispatch.lin`) to `@NoGC` `RasterizeGeneralLoopNoGc` + `ShadeGeneralFlat` using `fixed`-pinned `*F32`/`*Bool` light-array pointers.
+- Differential parity verified in `soft_opt_diff_test.lin` and `soft_opt_diff2_test.lin` across all modes `fastMode 1–7` & `3` vs reference `ShadeFragment` (`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left zero cracks, Early-Z depth match).
 
 Per-ray stack scratch reuse for `Bvh3d.Raycast` and future row-strip parallelism for `SoftRenderer3d` are planned optimizations for v0.2.
 

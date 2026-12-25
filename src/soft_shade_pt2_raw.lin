@@ -1,0 +1,389 @@
+//! Compact 16-arg `@NoGC` `RawLoad` shaders for `fastMode == 6/7`
+//! (1 directional light + 1..2 point lights + optional hemisphere/fog).
+
+@file:NoGC
+
+/// Compact 16-arg Blinn-Phong shader for `fastMode == 6` (1 dir + 1..2 pt + optional hemi/fog).
+@NoGC
+fun ShadeBlinnPt2Raw(
+	cPtr: *F32,
+	texPtr: *U32,
+	sPtr: *F32,
+	flags: I64,
+	texWH: I64,
+	wx: F32,
+	wy: F32,
+	wz: F32,
+	nxIn: F32,
+	nyIn: F32,
+	nzIn: F32,
+	uu: F32,
+	vv: F32,
+	lsx: F32,
+	lsy: F32,
+	lsz: F32
+) -> U32 {
+	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
+	let nx = nxIn * invN
+	let ny = nyIn * invN
+	let nz = nzIn * invN
+	// SAFETY: cPtr pinned for CF_COUNT (63) elements for the synchronous draw call.
+	unsafe {
+		var br = cPtr[CF_MBR]
+		var bg = cPtr[CF_MBG]
+		var bb = cPtr[CF_MBB]
+		var ba = cPtr[CF_MBA]
+		if (flags & SF_NEED_UV) != 0 {
+			let tw = (texWH >> 32) & 0xFFFFFFFF
+			let th = texWH & 0xFFFFFFFF
+			let tx = SampleTexFlat(
+				texPtr,
+				tw,
+				th,
+				cPtr[CF_TWF],
+				cPtr[CF_THF],
+				cPtr[CF_TWM1F],
+				cPtr[CF_THM1F],
+				(flags & SF_TEX_REP) != 0,
+				(flags & SF_TEX_BIL) != 0,
+				uu,
+				vv
+			)
+			br *= tx.0
+			bg *= tx.1
+			bb *= tx.2
+			ba *= tx.3
+		}
+		let vx = cPtr[CF_CAMX] - wx
+		let vy = cPtr[CF_CAMY] - wy
+		let vz = cPtr[CF_CAMZ] - wz
+		let vDistSq = vx * vx + vy * vy + vz * vz
+		let invV = FastInvSqrtF32(vDistSq)
+		let vdx = vx * invV
+		let vdy = vy * invV
+		let vdz = vz * invV
+		let hasSpec = (flags & SF_HAS_SPEC) != 0
+		let mShI = ((flags >> 16) & 511) - 1
+		let sh = cPtr[CF_MSH]
+		var outR = br * cPtr[CF_AMBR]
+		var outG = bg * cPtr[CF_AMBG]
+		var outB = bb * cPtr[CF_AMBB]
+		let d0Lx = cPtr[CF_D0LX]
+		let d0Ly = cPtr[CF_D0LY]
+		let d0Lz = cPtr[CF_D0LZ]
+		let d0Nl = nx * d0Lx + ny * d0Ly + nz * d0Lz
+		if d0Nl > 0.0f32 {
+			let shF = if (flags & SF_NEED_SH) != 0 {
+				SampleShadowFactorFast(
+					sPtr,
+					(flags >> 25) & 0xFFFF,
+					cPtr[CF_SSIZEF],
+					lsx,
+					lsy,
+					lsz,
+					cPtr[CF_SBIAS],
+					(flags & SF_PCF3X3) != 0
+				)
+			} else {
+				1.0f32
+			}
+			var spec: F32 = 0.0f32
+			if hasSpec {
+				let hx = d0Lx + vdx
+				let hy = d0Ly + vdy
+				let hz = d0Lz + vdz
+				let invH = FastInvSqrtF32(hx * hx + hy * hy + hz * hz)
+				if invH > 0.0f32 {
+					let nh = (nx * hx + ny * hy + nz * hz) * invH
+					if nh > 0.0f32 {
+						spec = EvalSpecPowF32(if nh > 1.0f32 { 1.0f32 } else { nh }, sh, mShI)
+					}
+				}
+			}
+			let nlc = if d0Nl > 1.0f32 { 1.0f32 } else { d0Nl }
+			outR += cPtr[CF_D0R] * shF * (br * nlc + cPtr[CF_MSR] * spec)
+			outG += cPtr[CF_D0G] * shF * (bg * nlc + cPtr[CF_MSG] * spec)
+			outB += cPtr[CF_D0B] * shF * (bb * nlc + cPtr[CF_MSB] * spec)
+		}
+		let ptCount = (flags >> 10) & 3
+		var pi: I64 = 0
+		for pi < ptCount {
+			let pb = CF_P0PX + pi * 9
+			let dx = cPtr[pb] - wx
+			let dy = cPtr[pb + 1] - wy
+			let dz = cPtr[pb + 2] - wz
+			let d2 = dx * dx + dy * dy + dz * dz
+			let rng = cPtr[pb + 6]
+			if d2 > 1e-6f32 && (rng <= 0.0f32 || d2 <= cPtr[pb + 7]) {
+				let invD = FastInvSqrtF32(d2)
+				let dist = d2 * invD
+				let lx = dx * invD
+				let ly = dy * invD
+				let lz = dz * invD
+				let nl = nx * lx + ny * ly + nz * lz
+				if nl > 0.0f32 {
+					let nlc = if nl > 1.0f32 { 1.0f32 } else { nl }
+					let att = if rng > 0.0f32 {
+						let t = ClampF32(1.0f32 - dist * cPtr[pb + 8], 0.0f32, 1.0f32)
+						t * t / (1.0f32 + d2 * 0.25f32)
+					} else {
+						1.0f32 / (1.0f32 + d2)
+					}
+					var spec: F32 = 0.0f32
+					if hasSpec {
+						let hx = lx + vdx
+						let hy = ly + vdy
+						let hz = lz + vdz
+						let invH = FastInvSqrtF32(hx * hx + hy * hy + hz * hz)
+						if invH > 0.0f32 {
+							let nh = (nx * hx + ny * hy + nz * hz) * invH
+							if nh > 0.0f32 {
+								spec = EvalSpecPowF32(if nh > 1.0f32 { 1.0f32 } else { nh }, sh, mShI)
+							}
+						}
+					}
+					outR += cPtr[pb + 3] * att * (br * nlc + cPtr[CF_MSR] * spec)
+					outG += cPtr[pb + 4] * att * (bg * nlc + cPtr[CF_MSG] * spec)
+					outB += cPtr[pb + 5] * att * (bb * nlc + cPtr[CF_MSB] * spec)
+				}
+			}
+			pi += 1
+		}
+		if (flags & SF_HAS_HEMI) != 0 {
+			let hw = ClampF32(ny * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+			outR += br * (cPtr[CF_HGNDR] + cPtr[CF_HDIFR] * hw)
+			outG += bg * (cPtr[CF_HGNDG] + cPtr[CF_HDIFG] * hw)
+			outB += bb * (cPtr[CF_HGNDB] + cPtr[CF_HDIFB] * hw)
+		}
+		let fogKind = (flags >> 8) & 3
+		if fogKind != 0 {
+			let vDist = if vDistSq > 1e-12f32 {
+				vDistSq * invV
+			} else {
+				0.0f32
+			}
+			let f = if fogKind == 1 {
+				ClampF32((vDist - cPtr[CF_FOGSTART]) * cPtr[CF_FOGINVSPAN], 0.0f32, 1.0f32)
+			} else {
+				EvalExpFogF32(vDist, cPtr[CF_FOGDENS])
+			}
+			if f > 0.0f32 {
+				outR += (cPtr[CF_FOGR] - outR) * f
+				outG += (cPtr[CF_FOGG] - outG) * f
+				outB += (cPtr[CF_FOGB] - outB) * f
+			}
+		}
+		PackRgbaFastF32(outR, outG, outB, ba)
+	}
+}
+
+/// Compact 16-arg PbrLite shader for `fastMode == 7` (1 dir + 1..2 pt + optional hemi/fog).
+@NoGC
+fun ShadePbrPt2Raw(
+	cPtr: *F32,
+	texPtr: *U32,
+	sPtr: *F32,
+	flags: I64,
+	texWH: I64,
+	wx: F32,
+	wy: F32,
+	wz: F32,
+	nxIn: F32,
+	nyIn: F32,
+	nzIn: F32,
+	uu: F32,
+	vv: F32,
+	lsx: F32,
+	lsy: F32,
+	lsz: F32
+) -> U32 {
+	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
+	let nx = nxIn * invN
+	let ny = nyIn * invN
+	let nz = nzIn * invN
+	// SAFETY: cPtr pinned for CF_COUNT (63) elements for the synchronous draw call.
+	unsafe {
+		var br = cPtr[CF_MBR]
+		var bg = cPtr[CF_MBG]
+		var bb = cPtr[CF_MBB]
+		var ba = cPtr[CF_MBA]
+		if (flags & SF_NEED_UV) != 0 {
+			let tw = (texWH >> 32) & 0xFFFFFFFF
+			let th = texWH & 0xFFFFFFFF
+			let tx = SampleTexFlat(
+				texPtr,
+				tw,
+				th,
+				cPtr[CF_TWF],
+				cPtr[CF_THF],
+				cPtr[CF_TWM1F],
+				cPtr[CF_THM1F],
+				(flags & SF_TEX_REP) != 0,
+				(flags & SF_TEX_BIL) != 0,
+				uu,
+				vv
+			)
+			br *= tx.0
+			bg *= tx.1
+			bb *= tx.2
+			ba *= tx.3
+		}
+		let vx = cPtr[CF_CAMX] - wx
+		let vy = cPtr[CF_CAMY] - wy
+		let vz = cPtr[CF_CAMZ] - wz
+		let vDistSq = vx * vx + vy * vy + vz * vz
+		let invV = FastInvSqrtF32(vDistSq)
+		let vdx = vx * invV
+		let vdy = vy * invV
+		let vdz = vz * invV
+		let ambFac = cPtr[CF_MAMBF]
+		let kdBase = cPtr[CF_MKD]
+		var outR = br * cPtr[CF_AMBR] * ambFac
+		var outG = bg * cPtr[CF_AMBG] * ambFac
+		var outB = bb * cPtr[CF_AMBB] * ambFac
+		let metal = cPtr[CF_MMET]
+		let f0r = 0.04f32 + (br - 0.04f32) * metal
+		let f0g = 0.04f32 + (bg - 0.04f32) * metal
+		let f0b = 0.04f32 + (bb - 0.04f32) * metal
+		let kdPi = kdBase * INV_PI_F32
+		let brKdPi = br * kdPi
+		let bgKdPi = bg * kdPi
+		let bbKdPi = bb * kdPi
+		let kSmith = cPtr[CF_MKS]
+		let omk = cPtr[CF_MOMK]
+		let a2 = cPtr[CF_MA2]
+		let a2m1 = cPtr[CF_MA2M1]
+		let nDotV = ClampF32(nx * vdx + ny * vdy + nz * vdz, 0.001f32, 1.0f32)
+		let gV = nDotV / (nDotV * omk + kSmith)
+		let d0Lx = cPtr[CF_D0LX]
+		let d0Ly = cPtr[CF_D0LY]
+		let d0Lz = cPtr[CF_D0LZ]
+		let d0Nl = nx * d0Lx + ny * d0Ly + nz * d0Lz
+		if d0Nl > 0.0f32 {
+			let shF = if (flags & SF_NEED_SH) != 0 {
+				SampleShadowFactorFast(
+					sPtr,
+					(flags >> 25) & 0xFFFF,
+					cPtr[CF_SSIZEF],
+					lsx,
+					lsy,
+					lsz,
+					cPtr[CF_SBIAS],
+					(flags & SF_PCF3X3) != 0
+				)
+			} else {
+				1.0f32
+			}
+			let nlc = if d0Nl > 1.0f32 { 1.0f32 } else { d0Nl }
+			let hxRaw = d0Lx + vdx
+			let hyRaw = d0Ly + vdy
+			let hzRaw = d0Lz + vdz
+			let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
+			let hx = hxRaw * invH
+			let hy = hyRaw * invH
+			let hz = hzRaw * invH
+			let nh = ClampF32(nx * hx + ny * hy + nz * hz, 0.0f32, 1.0f32)
+			let vh = ClampF32(vdx * hx + vdy * hy + vdz * hz, 0.0f32, 1.0f32)
+			let dTerm = nh * nh * a2m1 + 1.0f32
+			let dDenom = PI_F32 * dTerm * dTerm
+			let ndf = if dDenom > 1e-7f32 {
+				a2 / dDenom
+			} else {
+				0.0f32
+			}
+			let gL = nlc / (nlc * omk + kSmith)
+			let fu = 1.0f32 - vh
+			let fu2 = fu * fu
+			let fb0 = fu2 * fu2 * fu
+			let fr = f0r + (1.0f32 - f0r) * fb0
+			let fg = f0g + (1.0f32 - f0g) * fb0
+			let fb = f0b + (1.0f32 - f0b) * fb0
+			let spec = ndf * gV * gL / (4.0f32 * nDotV * nlc + 1e-4f32)
+			let rad = shF * nlc
+			outR += cPtr[CF_D0R] * rad * ((1.0f32 - fr) * brKdPi + fr * spec)
+			outG += cPtr[CF_D0G] * rad * ((1.0f32 - fg) * bgKdPi + fg * spec)
+			outB += cPtr[CF_D0B] * rad * ((1.0f32 - fb) * bbKdPi + fb * spec)
+		}
+		let ptCount = (flags >> 10) & 3
+		var pi: I64 = 0
+		for pi < ptCount {
+			let pb = CF_P0PX + pi * 9
+			let dx = cPtr[pb] - wx
+			let dy = cPtr[pb + 1] - wy
+			let dz = cPtr[pb + 2] - wz
+			let d2 = dx * dx + dy * dy + dz * dz
+			let rng = cPtr[pb + 6]
+			if d2 > 1e-6f32 && (rng <= 0.0f32 || d2 <= cPtr[pb + 7]) {
+				let invD = FastInvSqrtF32(d2)
+				let dist = d2 * invD
+				let lx = dx * invD
+				let ly = dy * invD
+				let lz = dz * invD
+				let nl = nx * lx + ny * ly + nz * lz
+				if nl > 0.0f32 {
+					let nlc = if nl > 1.0f32 { 1.0f32 } else { nl }
+					let att = if rng > 0.0f32 {
+						let t = ClampF32(1.0f32 - dist * cPtr[pb + 8], 0.0f32, 1.0f32)
+						t * t / (1.0f32 + d2 * 0.25f32)
+					} else {
+						1.0f32 / (1.0f32 + d2)
+					}
+					let hxRaw = lx + vdx
+					let hyRaw = ly + vdy
+					let hzRaw = lz + vdz
+					let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
+					let hx = hxRaw * invH
+					let hy = hyRaw * invH
+					let hz = hzRaw * invH
+					let nh = ClampF32(nx * hx + ny * hy + nz * hz, 0.0f32, 1.0f32)
+					let vh = ClampF32(vdx * hx + vdy * hy + vdz * hz, 0.0f32, 1.0f32)
+					let dTerm = nh * nh * a2m1 + 1.0f32
+					let dDenom = PI_F32 * dTerm * dTerm
+					let ndf = if dDenom > 1e-7f32 {
+						a2 / dDenom
+					} else {
+						0.0f32
+					}
+					let gL = nlc / (nlc * omk + kSmith)
+					let fu = 1.0f32 - vh
+					let fu2 = fu * fu
+					let fb0 = fu2 * fu2 * fu
+					let fr = f0r + (1.0f32 - f0r) * fb0
+					let fg = f0g + (1.0f32 - f0g) * fb0
+					let fb = f0b + (1.0f32 - f0b) * fb0
+					let spec = ndf * gV * gL / (4.0f32 * nDotV * nlc + 1e-4f32)
+					let rad = att * nlc
+					outR += cPtr[pb + 3] * rad * ((1.0f32 - fr) * brKdPi + fr * spec)
+					outG += cPtr[pb + 4] * rad * ((1.0f32 - fg) * bgKdPi + fg * spec)
+					outB += cPtr[pb + 5] * rad * ((1.0f32 - fb) * bbKdPi + fb * spec)
+				}
+			}
+			pi += 1
+		}
+		if (flags & SF_HAS_HEMI) != 0 {
+			let hw = ClampF32(ny * 0.5f32 + 0.5f32, 0.0f32, 1.0f32)
+			outR += br * kdBase * (cPtr[CF_HGNDR] + cPtr[CF_HDIFR] * hw)
+			outG += bg * kdBase * (cPtr[CF_HGNDG] + cPtr[CF_HDIFG] * hw)
+			outB += bb * kdBase * (cPtr[CF_HGNDB] + cPtr[CF_HDIFB] * hw)
+		}
+		let fogKind = (flags >> 8) & 3
+		if fogKind != 0 {
+			let vDist = if vDistSq > 1e-12f32 {
+				vDistSq * invV
+			} else {
+				0.0f32
+			}
+			let f = if fogKind == 1 {
+				ClampF32((vDist - cPtr[CF_FOGSTART]) * cPtr[CF_FOGINVSPAN], 0.0f32, 1.0f32)
+			} else {
+				EvalExpFogF32(vDist, cPtr[CF_FOGDENS])
+			}
+			if f > 0.0f32 {
+				outR += (cPtr[CF_FOGR] - outR) * f
+				outG += (cPtr[CF_FOGG] - outG) * f
+				outB += (cPtr[CF_FOGB] - outB) * f
+			}
+		}
+		PackRgbaFastF32(outR, outG, outB, ba)
+	}
+}

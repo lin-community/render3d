@@ -23,7 +23,9 @@ struct DrawShaderCtx {
 	needUv: Bool
 	needWorld: Bool
 	needNormal: Bool
-	// 0=opaqueSolidUnlit, 1=opaqueBlinnDir0, 2=opaquePbrDir0, 3=general
+	// 0=opaqueSolidUnlit, 1=opaqueBlinnDir0, 2=opaquePbrDir0, 3=general,
+	// 4=opaqueBlinnDirHemiFog, 5=opaquePbrDirHemiFog,
+	// 6=opaqueBlinnDirPt2(hemi/fog), 7=opaquePbrDirPt2(hemi/fog)
 	fastMode: I32
 	solidUnlitColor: U32
 	// Material scalars
@@ -54,6 +56,41 @@ struct DrawShaderCtx {
 	d0R: F32
 	d0G: F32
 	d0B: F32
+	// Hemisphere + fog scalars (hoisted for fastMode 4/5/6/7 and general loop)
+	hasHemi: Bool
+	hemiGndR: F32
+	hemiGndG: F32
+	hemiGndB: F32
+	hemiDiffR: F32
+	hemiDiffG: F32
+	hemiDiffB: F32
+	fogKind: I32
+	fogStart: F32
+	fogInvSpan: F32
+	fogDensity: F32
+	fogR: F32
+	fogG: F32
+	fogB: F32
+	// Up to 2 point lights hoisted for fastMode 6/7 (0 List indexing per pixel)
+	ptCount: I64
+	p0Px: F32
+	p0Py: F32
+	p0Pz: F32
+	p0R: F32
+	p0G: F32
+	p0B: F32
+	p0Range: F32
+	p0RangeSq: F32
+	p0InvRange: F32
+	p1Px: F32
+	p1Py: F32
+	p1Pz: F32
+	p1R: F32
+	p1G: F32
+	p1B: F32
+	p1Range: F32
+	p1RangeSq: F32
+	p1InvRange: F32
 	// Texture metadata
 	tw: I64
 	th: I64
@@ -128,6 +165,39 @@ fun NewDrawShaderCtx() -> ^DrawShaderCtx {
 		d0R: 0.0f32
 		d0G: 0.0f32
 		d0B: 0.0f32
+		hasHemi: false
+		hemiGndR: 0.0f32
+		hemiGndG: 0.0f32
+		hemiGndB: 0.0f32
+		hemiDiffR: 0.0f32
+		hemiDiffG: 0.0f32
+		hemiDiffB: 0.0f32
+		fogKind: 0i32
+		fogStart: 0.0f32
+		fogInvSpan: 0.0f32
+		fogDensity: 0.0f32
+		fogR: 0.0f32
+		fogG: 0.0f32
+		fogB: 0.0f32
+		ptCount: 0
+		p0Px: 0.0f32
+		p0Py: 0.0f32
+		p0Pz: 0.0f32
+		p0R: 0.0f32
+		p0G: 0.0f32
+		p0B: 0.0f32
+		p0Range: 0.0f32
+		p0RangeSq: 0.0f32
+		p0InvRange: 0.0f32
+		p1Px: 0.0f32
+		p1Py: 0.0f32
+		p1Pz: 0.0f32
+		p1R: 0.0f32
+		p1G: 0.0f32
+		p1B: 0.0f32
+		p1Range: 0.0f32
+		p1RangeSq: 0.0f32
+		p1InvRange: 0.0f32
 		tw: 0
 		th: 0
 		twf: 0.0f32
@@ -166,21 +236,36 @@ fun UpdateDrawShaderCtx(
 	transparent: Bool,
 	enableBackfaceCull: Bool,
 	useShadow: Bool,
-	var mat: PreparedMaterial,
-	var lights: PreparedFrameLights,
+	mat: ^PreparedMaterial,
+	lights: ^PreparedFrameLights,
 	var sm: PreparedShadowMatF32
 ) {
-	let singleDirNoFog = lights.dirCount == 1 && lights.ptCount == 0 && !lights.hasHemi && lights.fogKind == 0i32
-	let fastMode: I32 = if !transparent && mat.kind == 0i32 && !mat.hasTexture && lights.fogKind == 0i32 {
+	let mKind = mat.kind
+	let ptCnt = lights.ptCount
+	let singleDir = lights.dirCount == 1
+	let noPt = ptCnt == 0
+	let pt12 = ptCnt >= 1 && ptCnt <= 2
+	let noHemi = !lights.hasHemi
+	let fogKind = lights.fogKind
+	let noFog = fogKind == 0i32
+	let fastMode: I32 = if !transparent && mKind == 0i32 && !mat.hasTexture && noFog {
 		0i32
-	} else if !transparent && singleDirNoFog && mat.kind == 1i32 {
+	} else if !transparent && singleDir && noPt && noHemi && noFog && mKind == 1i32 {
 		1i32
-	} else if !transparent && singleDirNoFog && mat.kind == 2i32 {
+	} else if !transparent && singleDir && noPt && noHemi && noFog && mKind == 2i32 {
 		2i32
+	} else if !transparent && singleDir && noPt && mKind == 1i32 {
+		4i32
+	} else if !transparent && singleDir && noPt && mKind == 2i32 {
+		5i32
+	} else if !transparent && singleDir && pt12 && mKind == 1i32 {
+		6i32
+	} else if !transparent && singleDir && pt12 && mKind == 2i32 {
+		7i32
 	} else {
 		3i32
 	}
-	let needShadow = useShadow && sm.valid && sm.isOrtho && mat.kind != 0i32
+	let needShadow = useShadow && sm.valid && sm.isOrtho && mKind != 0i32
 	ctx.w = w
 	ctx.h = h
 	ctx.wfHalf = w as F32 * 0.5f32
@@ -197,8 +282,8 @@ fun UpdateDrawShaderCtx(
 	ctx.dir0UseSh = needShadow && lights.dir0CastShadow
 	ctx.needShadow = needShadow
 	ctx.needUv = mat.hasTexture
-	ctx.needWorld = mat.kind != 0i32 || lights.fogKind != 0i32
-	ctx.needNormal = mat.kind != 0i32
+	ctx.needWorld = mKind != 0i32 || fogKind != 0i32
+	ctx.needNormal = mKind != 0i32
 	ctx.fastMode = fastMode
 	ctx.solidUnlitColor = if fastMode == 0i32 {
 		PackRgbaFastF32(mat.br, mat.bg, mat.bb, mat.ba)
@@ -231,6 +316,43 @@ fun UpdateDrawShaderCtx(
 	ctx.d0R = lights.dir0R
 	ctx.d0G = lights.dir0G
 	ctx.d0B = lights.dir0B
+	ctx.hasHemi = lights.hasHemi
+	ctx.hemiGndR = lights.hemiGndR
+	ctx.hemiGndG = lights.hemiGndG
+	ctx.hemiGndB = lights.hemiGndB
+	ctx.hemiDiffR = lights.hemiDiffR
+	ctx.hemiDiffG = lights.hemiDiffG
+	ctx.hemiDiffB = lights.hemiDiffB
+	ctx.fogKind = fogKind
+	ctx.fogStart = lights.fogStart
+	ctx.fogInvSpan = lights.fogInvSpan
+	ctx.fogDensity = lights.fogDensity
+	ctx.fogR = lights.fogR
+	ctx.fogG = lights.fogG
+	ctx.fogB = lights.fogB
+	ctx.ptCount = ptCnt
+	if ptCnt >= 1 {
+		ctx.p0Px = lights.ptPx[0]
+		ctx.p0Py = lights.ptPy[0]
+		ctx.p0Pz = lights.ptPz[0]
+		ctx.p0R = lights.ptR[0]
+		ctx.p0G = lights.ptG[0]
+		ctx.p0B = lights.ptB[0]
+		ctx.p0Range = lights.ptRange[0]
+		ctx.p0RangeSq = lights.ptRangeSq[0]
+		ctx.p0InvRange = lights.ptInvRange[0]
+	}
+	if ptCnt >= 2 {
+		ctx.p1Px = lights.ptPx[1]
+		ctx.p1Py = lights.ptPy[1]
+		ctx.p1Pz = lights.ptPz[1]
+		ctx.p1R = lights.ptR[1]
+		ctx.p1G = lights.ptG[1]
+		ctx.p1B = lights.ptB[1]
+		ctx.p1Range = lights.ptRange[1]
+		ctx.p1RangeSq = lights.ptRangeSq[1]
+		ctx.p1InvRange = lights.ptInvRange[1]
+	}
 	ctx.tw = mat.texW
 	ctx.th = mat.texH
 	ctx.twf = mat.texWf

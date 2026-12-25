@@ -1,0 +1,189 @@
+//! Flat-scalar `@NoGC` shading kernels for fog, point-light helpers, and 1 directional
+//! light with optional hemisphere light and linear/exponential fog. Zero `GcLoad`s,
+//! zero `List` indexing, and zero `>64B` value-struct copies per pixel.
+
+@file:NoGC
+
+import core.math
+
+@NoGC
+fun ApplyFogFlat(
+	r: F32,
+	g: F32,
+	b: F32,
+	dist: F32,
+	fogKind: I32,
+	fogStart: F32,
+	fogInvSpan: F32,
+	fogDensity: F32,
+	fogR: F32,
+	fogG: F32,
+	fogB: F32
+) -> struct(F32, F32, F32) {
+	if fogKind == 0i32 {
+		return .(r, g, b)
+	}
+	let f = if fogKind == 1i32 {
+		ClampF32((dist - fogStart) * fogInvSpan, 0.0f32, 1.0f32)
+	} else {
+		let att = math.Exp(-((fogDensity * dist) as F64)) as F32
+		ClampF32(1.0f32 - att, 0.0f32, 1.0f32)
+	}
+	if f <= 0.0f32 {
+		return .(r, g, b)
+	}
+	.(r + (fogR - r) * f, g + (fogG - g) * f, b + (fogB - b) * f)
+}
+
+@NoGC
+fun EvalBlinnPointFlat(
+	br: F32,
+	bg: F32,
+	bb: F32,
+	sr: F32,
+	sg: F32,
+	sb: F32,
+	sh: F32,
+	shInt: I64,
+	hasSpec: Bool,
+	wx: F32,
+	wy: F32,
+	wz: F32,
+	nx: F32,
+	ny: F32,
+	nz: F32,
+	vdx: F32,
+	vdy: F32,
+	vdz: F32,
+	pPx: F32,
+	pPy: F32,
+	pPz: F32,
+	pR: F32,
+	pG: F32,
+	pB: F32,
+	pRange: F32,
+	pRangeSq: F32,
+	pInvRange: F32
+) -> struct(F32, F32, F32) {
+	let dx = pPx - wx
+	let dy = pPy - wy
+	let dz = pPz - wz
+	let d2 = dx * dx + dy * dy + dz * dz
+	if d2 <= 1e-6f32 || (pRange > 0.0f32 && d2 > pRangeSq) {
+		return .(0.0f32, 0.0f32, 0.0f32)
+	}
+	let invDist = FastInvSqrtF32(d2)
+	let dist = d2 * invDist
+	let lx = dx * invDist
+	let ly = dy * invDist
+	let lz = dz * invDist
+	let nDotL = nx * lx + ny * ly + nz * lz
+	if nDotL <= 0.0f32 {
+		return .(0.0f32, 0.0f32, 0.0f32)
+	}
+	let nDotLc = if nDotL > 1.0f32 { 1.0f32 } else { nDotL }
+	let att = if pRange > 0.0f32 {
+		let t = ClampF32(1.0f32 - dist * pInvRange, 0.0f32, 1.0f32)
+		t * t / (1.0f32 + d2 * 0.25f32)
+	} else {
+		1.0f32 / (1.0f32 + d2)
+	}
+	var spec: F32 = 0.0f32
+	if hasSpec {
+		let hxRaw = lx + vdx
+		let hyRaw = ly + vdy
+		let hzRaw = lz + vdz
+		let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
+		if invH > 0.0f32 {
+			let nDotH = (nx * hxRaw + ny * hyRaw + nz * hzRaw) * invH
+			if nDotH > 0.0f32 {
+				spec = EvalSpecPowF32(if nDotH > 1.0f32 { 1.0f32 } else { nDotH }, sh, shInt)
+			}
+		}
+	}
+	.(pR * att * (br * nDotLc + sr * spec), pG * att * (bg * nDotLc + sg * spec), pB * att * (bb * nDotLc + sb * spec))
+}
+
+@NoGC
+fun EvalPbrPointFlat(
+	brKdPi: F32,
+	bgKdPi: F32,
+	bbKdPi: F32,
+	f0r: F32,
+	f0g: F32,
+	f0b: F32,
+	kSmith: F32,
+	oneMinusK: F32,
+	alpha2: F32,
+	alpha2M1: F32,
+	nDotV: F32,
+	gV: F32,
+	wx: F32,
+	wy: F32,
+	wz: F32,
+	nx: F32,
+	ny: F32,
+	nz: F32,
+	vdx: F32,
+	vdy: F32,
+	vdz: F32,
+	pPx: F32,
+	pPy: F32,
+	pPz: F32,
+	pR: F32,
+	pG: F32,
+	pB: F32,
+	pRange: F32,
+	pRangeSq: F32,
+	pInvRange: F32
+) -> struct(F32, F32, F32) {
+	let dx = pPx - wx
+	let dy = pPy - wy
+	let dz = pPz - wz
+	let d2 = dx * dx + dy * dy + dz * dz
+	if d2 <= 1e-6f32 || (pRange > 0.0f32 && d2 > pRangeSq) {
+		return .(0.0f32, 0.0f32, 0.0f32)
+	}
+	let invDist = FastInvSqrtF32(d2)
+	let dist = d2 * invDist
+	let lx = dx * invDist
+	let ly = dy * invDist
+	let lz = dz * invDist
+	let nDotL = nx * lx + ny * ly + nz * lz
+	if nDotL <= 0.0f32 {
+		return .(0.0f32, 0.0f32, 0.0f32)
+	}
+	let nDotLc = if nDotL > 1.0f32 { 1.0f32 } else { nDotL }
+	let att = if pRange > 0.0f32 {
+		let t = ClampF32(1.0f32 - dist * pInvRange, 0.0f32, 1.0f32)
+		t * t / (1.0f32 + d2 * 0.25f32)
+	} else {
+		1.0f32 / (1.0f32 + d2)
+	}
+	let hxRaw = lx + vdx
+	let hyRaw = ly + vdy
+	let hzRaw = lz + vdz
+	let invH = FastInvSqrtF32(hxRaw * hxRaw + hyRaw * hyRaw + hzRaw * hzRaw)
+	let hx = hxRaw * invH
+	let hy = hyRaw * invH
+	let hz = hzRaw * invH
+	let nDotH = ClampF32(nx * hx + ny * hy + nz * hz, 0.0f32, 1.0f32)
+	let vDotH = ClampF32(vdx * hx + vdy * hy + vdz * hz, 0.0f32, 1.0f32)
+	let dTerm = nDotH * nDotH * alpha2M1 + 1.0f32
+	let dDenom = PI_F32 * dTerm * dTerm
+	let ndf = if dDenom > 1e-7f32 {
+		alpha2 / dDenom
+	} else {
+		0.0f32
+	}
+	let gL = nDotLc / (nDotLc * oneMinusK + kSmith)
+	let fu = 1.0f32 - vDotH
+	let fu2 = fu * fu
+	let fresBase = fu2 * fu2 * fu
+	let fr = f0r + (1.0f32 - f0r) * fresBase
+	let fg = f0g + (1.0f32 - f0g) * fresBase
+	let fb = f0b + (1.0f32 - f0b) * fresBase
+	let specScale = ndf * gV * gL / (4.0f32 * nDotV * nDotLc + 1e-4f32)
+	let rad = att * nDotLc
+	.(pR * rad * ((1.0f32 - fr) * brKdPi + fr * specScale), pG * rad * ((1.0f32 - fg) * bgKdPi + fg * specScale), pB * rad * ((1.0f32 - fb) * bbKdPi + fb * specScale))
+}
