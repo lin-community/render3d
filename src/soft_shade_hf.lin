@@ -18,7 +18,7 @@ fun ApplyFogFlat(
 	fogDensity: F32,
 	fogR: F32,
 	fogG: F32,
-	fogB: F32
+	fogB: F32,
 ) -> struct(F32, F32, F32) {
 	if fogKind == 0i32 {
 		return .(r, g, b)
@@ -63,7 +63,7 @@ fun EvalBlinnPointFlat(
 	pB: F32,
 	pRange: F32,
 	pRangeSq: F32,
-	pInvRange: F32
+	pInvRange: F32,
 ) -> struct(F32, F32, F32) {
 	let dx = pPx - wx
 	let dy = pPy - wy
@@ -135,7 +135,7 @@ fun EvalPbrPointFlat(
 	pB: F32,
 	pRange: F32,
 	pRangeSq: F32,
-	pInvRange: F32
+	pInvRange: F32,
 ) -> struct(F32, F32, F32) {
 	let dx = pPx - wx
 	let dy = pPy - wy

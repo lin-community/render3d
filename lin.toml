@@ -1,7 +1,7 @@
 [package]
 name = "render3d"
-version = "0.1.2"
-lin = ">=0.21.3"
+version = "0.1.3"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin 3D scene graph, glTF skinning, BVH picking, 2x2-quad SIMD software rasterizer, and LWG3 WebGPU wire encoder."
 description_zh = "纯 Lin 3D 场景图、glTF 蒙皮、BVH 射线拾取、2x2 Quad SIMD 软件光栅化器与 LWG3 WebGPU 二进制命令流编码器。"

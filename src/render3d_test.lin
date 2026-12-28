@@ -10,7 +10,7 @@ import std.testing
 import vecmath
 
 fun MakeMat4ListF32(m: vecmath.Mat4) -> List[F32] {
-	var out: List[F32] = List[F32].WithCapacity(16)
+	let out: List[F32] = List[F32].WithCapacity(16)
 	var i: I64 = 0
 	for i < 16 {
 		out.Push(m.m[i] as F32)
@@ -112,7 +112,7 @@ fun TestProceduralGeometries(t: ^testing.Test) {
 		Mesh3d.Cylinder(0.5, 1.0, 2.0, 12),
 		Mesh3d.Torus(1.0, 0.25, 8, 12),
 		Mesh3d.Grid(6.0, 6),
-		Mesh3d.Axes(2.0)
+		Mesh3d.Axes(2.0),
 	]
 	var mi: I64 = 0
 	for mi < meshes.Len() {
@@ -141,7 +141,7 @@ fun TestProceduralGeometries(t: ^testing.Test) {
 @Test
 fun TestTextureFromImageByteOrder(t: ^testing.Test) {
 	let limits = Render3dLimits.Default()
-	var img = image.Image.New(2, 1)
+	let img = image.Image.New(2, 1)
 	img.SetPixel(0, 0, image.Color.Rgba(0x11u8, 0x22u8, 0x33u8, 0x44u8))
 	img.SetPixel(1, 0, image.Color.Rgba(0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8))
 	let tex = match Texture3d.FromImage(img, limits) {
@@ -209,7 +209,7 @@ fun PadTo4(var buf: List[U8], fill: U8) {
 
 @Test
 fun TestFromGltfSceneAndSkinning(t: ^testing.Test) {
-	var rawImg = image.Image.New(1, 1)
+	let rawImg = image.Image.New(1, 1)
 	rawImg.SetPixel(0, 0, image.Color.Rgba(0x20u8, 0x80u8, 0xE0u8, 0xFFu8))
 	let pngBytes = match image.EncodePng(rawImg) {
 		.Ok(b) => b
@@ -221,7 +221,7 @@ fun TestFromGltfSceneAndSkinning(t: ^testing.Test) {
 	var bin: List[U8] = []
 	let offPos = bin.Len()
 	let posVals: List[F32] = [
-		1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+		1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
 	]
 	var i: I64 = 0
 	for i < posVals.Len() {
@@ -230,7 +230,7 @@ fun TestFromGltfSceneAndSkinning(t: ^testing.Test) {
 	}
 	let offNorm = bin.Len()
 	let normVals: List[F32] = [
-		0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32
+		0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32,
 	]
 	i = 0
 	for i < normVals.Len() {
@@ -255,7 +255,7 @@ fun TestFromGltfSceneAndSkinning(t: ^testing.Test) {
 	let offWeights = bin.Len()
 	let wVals: List[F32] = [
 		0.5f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-		0.0f32
+		0.0f32,
 	]
 	i = 0
 	for i < wVals.Len() {
@@ -362,7 +362,7 @@ fun TestFromGltfSceneAndSkinning(t: ^testing.Test) {
 	}
 	var dstPos: List[F32] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
 	var dstNorm: List[F32] = [
-		0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+		0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
 	]
 	match ApplySkinningInto(
 		scene.meshes[0].positions.AsSlice(),
@@ -371,7 +371,7 @@ fun TestFromGltfSceneAndSkinning(t: ^testing.Test) {
 		scene.meshes[0].weights.AsSlice(),
 		jointMats.AsSlice(),
 		var dstPos,
-		var dstNorm
+		var dstNorm,
 	) {
 		.Ok(_) => {}
 		.Err(e) => {

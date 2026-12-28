@@ -16,7 +16,7 @@ def SoftRenderer3d {
 		prepMat: ^PreparedMaterial,
 		camX: F32,
 		camY: F32,
-		camZ: F32
+		camZ: F32,
 	) {
 		let idxList = mesh.indices
 		let cxL = self.clipX
@@ -153,7 +153,7 @@ def SoftRenderer3d {
 								nyPtr[i2],
 								nzPtr[i2],
 								u2,
-								v2
+								v2,
 							)
 						} else {
 							let v0 = self.LoadClipVert(mesh, i0, hasUvs)
@@ -215,7 +215,7 @@ def SoftRenderer3d {
 									cV.ny,
 									cV.nz,
 									cV.u,
-									cV.v
+									cV.v,
 								)
 								k += 1
 							}

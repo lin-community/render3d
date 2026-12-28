@@ -18,7 +18,7 @@ fun PushVert(
 	ny: F64,
 	nz: F64,
 	u: F64,
-	v: F64
+	v: F64,
 ) {
 	pos.Push(x as F32)
 	pos.Push(y as F32)
@@ -279,7 +279,7 @@ def Mesh3d {
 					-1.0,
 					0.0,
 					s * 0.5 + 0.5,
-					c * 0.5 + 0.5
+					c * 0.5 + 0.5,
 				)
 				i += 1
 			}
@@ -391,7 +391,7 @@ def Mesh3d {
 		var pos: List[F32] = List[F32].WithCapacity(3 * 24 * 3)
 		var norm: List[F32] = List[F32].WithCapacity(3 * 24 * 3)
 		var uv: List[F32] = List[F32].WithCapacity(3 * 24 * 2)
-		var idx: List[U32] = List[U32].WithCapacity(3 * 36)
+		let idx: List[U32] = List[U32].WithCapacity(3 * 36)
 
 		let unit = Mesh3d.Box(1.0, 1.0, 1.0)
 		var axis: I64 = 0
@@ -418,7 +418,7 @@ def Mesh3d {
 					unit.normals[vb + 1] as F64,
 					unit.normals[vb + 2] as F64,
 					uTag,
-					0.5
+					0.5,
 				)
 				v += 1
 			}

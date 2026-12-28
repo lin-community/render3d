@@ -64,7 +64,7 @@ fun RasterizeBlinnDirPt2LoopNoGc(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	let w = ctx.w
 	let stride = ctx.stride
@@ -150,7 +150,7 @@ fun RasterizeBlinnDirPt2LoopNoGc(
 							vv,
 							lsx,
 							lsy,
-							lsz
+							lsz,
 						)
 						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
 						unsafe {
@@ -238,7 +238,7 @@ fun RasterizePbrDirPt2LoopNoGc(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	let w = ctx.w
 	let stride = ctx.stride
@@ -324,7 +324,7 @@ fun RasterizePbrDirPt2LoopNoGc(
 							vv,
 							lsx,
 							lsy,
-							lsz
+							lsz,
 						)
 						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
 						unsafe {

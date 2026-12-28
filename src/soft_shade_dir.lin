@@ -23,7 +23,7 @@ fun SampleTexFlat(
 	repeat: Bool,
 	bilinear: Bool,
 	u: F32,
-	v: F32
+	v: F32,
 ) -> struct(F32, F32, F32, F32) {
 	let wu = WrapUvCoord(u, repeat)
 	let wv = WrapUvCoord(v, repeat)
@@ -101,7 +101,7 @@ fun SampleShadowFactorFast(
 	lsy: F32,
 	lsz: F32,
 	bias: F32,
-	pcf3x3: Bool
+	pcf3x3: Bool,
 ) -> F32 {
 	if shadowSize <= 0 || lsx < 0.0f32 || lsx >= shadowSizeF || lsy < 0.0f32 ||
 			lsy >= shadowSizeF || lsz < 0.0f32 || lsz > 1.0f32 {
@@ -212,7 +212,7 @@ fun ShadeBlinnSingleDir(
 	shadowSize: I64,
 	shadowSizeF: F32,
 	shadowBias: F32,
-	shadowPcf3x3: Bool
+	shadowPcf3x3: Bool,
 ) -> U32 {
 	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
 	let nx = nxIn * invN
@@ -293,7 +293,7 @@ fun ShadePbrSingleDir(
 	shadowSize: I64,
 	shadowSizeF: F32,
 	shadowBias: F32,
-	shadowPcf3x3: Bool
+	shadowPcf3x3: Bool,
 ) -> U32 {
 	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
 	let nx = nxIn * invN

@@ -48,7 +48,7 @@ fun UpdatePreparedMaterialRef(
 	dst: ^PreparedMaterial,
 	mat: Material3d,
 	textures: List[Texture3d],
-	enableBilinear: Bool
+	enableBilinear: Bool,
 ) {
 	var kind: I32 = 0i32
 	var br: F32 = 1.0f32
@@ -293,13 +293,13 @@ fun UpdatePreparedFrameLightsRef(lights: ^PreparedFrameLights, scene: Scene3d, e
 		}
 	}
 
-	var dirLx = lights.dirLx
-	var dirLy = lights.dirLy
-	var dirLz = lights.dirLz
-	var dirR = lights.dirR
-	var dirG = lights.dirG
-	var dirB = lights.dirB
-	var dirCastShadow = lights.dirCastShadow
+	let dirLx = lights.dirLx
+	let dirLy = lights.dirLy
+	let dirLz = lights.dirLz
+	let dirR = lights.dirR
+	let dirG = lights.dirG
+	let dirB = lights.dirB
+	let dirCastShadow = lights.dirCastShadow
 	dirLx.Clear()
 	dirLy.Clear()
 	dirLz.Clear()
@@ -308,15 +308,15 @@ fun UpdatePreparedFrameLightsRef(lights: ^PreparedFrameLights, scene: Scene3d, e
 	dirB.Clear()
 	dirCastShadow.Clear()
 
-	var ptPx = lights.ptPx
-	var ptPy = lights.ptPy
-	var ptPz = lights.ptPz
-	var ptR = lights.ptR
-	var ptG = lights.ptG
-	var ptB = lights.ptB
-	var ptRange = lights.ptRange
-	var ptRangeSq = lights.ptRangeSq
-	var ptInvRange = lights.ptInvRange
+	let ptPx = lights.ptPx
+	let ptPy = lights.ptPy
+	let ptPz = lights.ptPz
+	let ptR = lights.ptR
+	let ptG = lights.ptG
+	let ptB = lights.ptB
+	let ptRange = lights.ptRange
+	let ptRangeSq = lights.ptRangeSq
+	let ptInvRange = lights.ptInvRange
 	ptPx.Clear()
 	ptPy.Clear()
 	ptPz.Clear()

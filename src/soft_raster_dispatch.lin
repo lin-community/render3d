@@ -65,7 +65,7 @@ fun DispatchExtendedRaster(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	if fm == 4i32 {
 		return RasterizeBlinnDirHemiFogLoopNoGc(
@@ -127,7 +127,7 @@ fun DispatchExtendedRaster(
 			minXi,
 			maxXi,
 			minYi,
-			maxYi
+			maxYi,
 		)
 	}
 	if fm == 5i32 {
@@ -190,7 +190,7 @@ fun DispatchExtendedRaster(
 			minXi,
 			maxXi,
 			minYi,
-			maxYi
+			maxYi,
 		)
 	}
 	if fm == 6i32 {
@@ -253,7 +253,7 @@ fun DispatchExtendedRaster(
 			minXi,
 			maxXi,
 			minYi,
-			maxYi
+			maxYi,
 		)
 	}
 	if fm == 7i32 {
@@ -316,7 +316,7 @@ fun DispatchExtendedRaster(
 			minXi,
 			maxXi,
 			minYi,
-			maxYi
+			maxYi,
 		)
 	}
 	RasterizeGeneralLoopWrap(
@@ -382,6 +382,6 @@ fun DispatchExtendedRaster(
 		minXi,
 		maxXi,
 		minYi,
-		maxYi
+		maxYi,
 	)
 }

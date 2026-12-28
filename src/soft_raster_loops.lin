@@ -25,7 +25,7 @@ fun RasterizeSolidUnlitLoopNoGc(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	let w = ctx.w
 	let stride = ctx.stride
@@ -150,7 +150,7 @@ fun RasterizeBlinnDirLoopNoGc(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	// Hoist ALL ctx.* fields into local scalars before the scanline loop (zero GcLoad per pixel).
 	let w = ctx.w
@@ -299,7 +299,7 @@ fun RasterizeBlinnDirLoopNoGc(
 							sSize,
 							sSizeF,
 							sBias,
-							sPcf
+							sPcf,
 						)
 						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
 						unsafe {
@@ -389,7 +389,7 @@ fun RasterizePbrDirLoopNoGc(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	// Hoist ALL ctx.* fields into local scalars before the scanline loop (zero GcLoad per pixel).
 	let w = ctx.w
@@ -540,7 +540,7 @@ fun RasterizePbrDirLoopNoGc(
 							sSize,
 							sSizeF,
 							sBias,
-							sPcf
+							sPcf,
 						)
 						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
 						unsafe {

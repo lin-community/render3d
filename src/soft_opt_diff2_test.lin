@@ -19,7 +19,7 @@ fun RunDiffModeSuite(
 	usePcf: Bool,
 	seed: U64,
 	triCount: I64,
-	includeSpecial: Bool
+	includeSpecial: Bool,
 ) {
 	let w: I64 = 40
 	let h: I64 = 40
@@ -158,7 +158,7 @@ fun RunDiffModeSuite(
 
 		var refDepth: List[F32] = List[F32].WithCapacity(w * h)
 		var refColor: List[U32] = List[U32].WithCapacity(w * h)
-		var fastColor: List[U32] = List[U32].WithCapacity(w * h)
+		let fastColor: List[U32] = List[U32].WithCapacity(w * h)
 		var i: I64 = 0
 		for i < w * h {
 			refDepth.Push(1.0f32)
@@ -189,7 +189,7 @@ fun RunDiffModeSuite(
 			enableFog,
 			true,
 			var refDepth,
-			var refColor
+			var refColor,
 		)
 
 		var prepMat = PreparedMaterial.FromMaterial(mat, scene.textures, true)
@@ -228,7 +228,7 @@ fun RunDiffModeSuite(
 								sSize,
 								sSizeF,
 								cPtr,
-								w
+								w,
 							)
 						}
 					} else {
@@ -251,7 +251,7 @@ fun RunDiffModeSuite(
 							sSize,
 							sSizeF,
 							cPtr,
-							w
+							w,
 						)
 					}
 				}
@@ -261,14 +261,14 @@ fun RunDiffModeSuite(
 		if slot == 0 && !checkedBlinnMode {
 			t.Assert(
 				renderer.drawCtx.fastMode == expectedBlinnMode,
-				label + " blinn fastMode mismatch: got " + renderer.drawCtx.fastMode.ToString()
+				label + " blinn fastMode mismatch: got " + renderer.drawCtx.fastMode.ToString(),
 			)
 			checkedBlinnMode = true
 		}
 		if slot == 2 && !checkedPbrMode {
 			t.Assert(
 				renderer.drawCtx.fastMode == expectedPbrMode,
-				label + " pbr fastMode mismatch: got " + renderer.drawCtx.fastMode.ToString()
+				label + " pbr fastMode mismatch: got " + renderer.drawCtx.fastMode.ToString(),
 			)
 			checkedPbrMode = true
 		}

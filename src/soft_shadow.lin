@@ -126,7 +126,7 @@ def SoftRenderer3d {
 			var self.clipX,
 			var self.clipY,
 			var self.clipZ,
-			var self.clipW
+			var self.clipW,
 		)
 	}
 
@@ -154,7 +154,7 @@ def SoftRenderer3d {
 			v2.cz,
 			v2.cw,
 			sSize,
-			sPtr
+			sPtr,
 		)
 	}
 
@@ -173,7 +173,7 @@ def SoftRenderer3d {
 		cz2: F32,
 		cw2: F32,
 		sSize: I64,
-		sPtr: *F32
+		sPtr: *F32,
 	) {
 		let invW0 = 1.0f32 / cw0
 		let invW1 = 1.0f32 / cw1
@@ -194,9 +194,9 @@ def SoftRenderer3d {
 		if area > -1e-4f32 && area < 1e-4f32 {
 			return
 		}
-		var ax = sx0
-		var ay = sy0
-		var az = sz0
+		let ax = sx0
+		let ay = sy0
+		let az = sz0
 		var bx = sx1
 		var by = sy1
 		var bz = sz1

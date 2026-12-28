@@ -210,7 +210,7 @@ def SoftRenderer3d {
 			var self.clipX,
 			var self.clipY,
 			var self.clipZ,
-			var self.clipW
+			var self.clipW,
 		)
 	}
 
@@ -259,7 +259,7 @@ def SoftRenderer3d {
 		var self,
 		var scene: Scene3d,
 		camera: Camera3d,
-		var target: draw2d.SurfaceRgba
+		var target: draw2d.SurfaceRgba,
 	) -> Unit ! Render3dError {
 		if target.Width() != self.width || target.Height() != self.height {
 			return .Err(Render3dError.New(.InvalidArgument, "soft_raster: target surface dimensions must match renderer"))
@@ -355,7 +355,7 @@ def SoftRenderer3d {
 												cz2,
 												cw2,
 												sSize,
-												sPtr
+												sPtr,
 											)
 										} else {
 											let v0 = self.LoadShadowVert(i0)
@@ -369,7 +369,7 @@ def SoftRenderer3d {
 													clipped[k],
 													clipped[k + 1],
 													sSize,
-													sPtr
+													sPtr,
 												)
 												k += 1
 											}
@@ -448,7 +448,7 @@ def SoftRenderer3d {
 									useShadow,
 									pMat,
 									self.frameLightsRef,
-									var shadowMat
+									var shadowMat,
 								)
 								FillDrawCtxF32(var self.ctxF32, ctx, camX, camY, camZ)
 								self.DrawPreparedMesh(
@@ -465,7 +465,7 @@ def SoftRenderer3d {
 									pMat,
 									camX,
 									camY,
-									camZ
+									camZ,
 								)
 							}
 						} else {
@@ -485,7 +485,7 @@ def SoftRenderer3d {
 								useShadow,
 								pMat,
 								self.frameLightsRef,
-								var shadowMat
+								var shadowMat,
 							)
 							FillDrawCtxF32(var self.ctxF32, ctx, camX, camY, camZ)
 							self.DrawPreparedMesh(
@@ -502,7 +502,7 @@ def SoftRenderer3d {
 								pMat,
 								camX,
 								camY,
-								camZ
+								camZ,
 							)
 						}
 						ci += 1

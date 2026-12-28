@@ -1,7 +1,6 @@
 //! Flat Arena 3D scene graph with generational `NodeId` handles, cycle detection,
 //! iterative dirty-transform propagation, and frustum culling.
 
-import core.math
 import vecmath
 
 /// Scene graph node stored in `Scene3d.nodes` flat arena.

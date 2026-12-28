@@ -4,8 +4,6 @@
 
 @file:NoGC
 
-import core.math
-
 @NoGC
 fun ApplyFogFast(r: F32, g: F32, b: F32, dist: F32, lights: ^PreparedFrameLights) -> struct(F32, F32, F32) {
 	ApplyFogFlat(
@@ -19,7 +17,7 @@ fun ApplyFogFast(r: F32, g: F32, b: F32, dist: F32, lights: ^PreparedFrameLights
 		lights.fogDensity,
 		lights.fogR,
 		lights.fogG,
-		lights.fogB
+		lights.fogB,
 	)
 }
 
@@ -114,7 +112,7 @@ fun ShadeGeneralFlat(
 	shadowSize: I64,
 	shadowSizeF: F32,
 	shadowBias: F32,
-	shadowPcf3x3: Bool
+	shadowPcf3x3: Bool,
 ) -> U32 {
 	var br = mBr
 	var bg = mBg
@@ -215,7 +213,7 @@ fun ShadeGeneralFlat(
 							lsy,
 							lsz,
 							shadowBias,
-							shadowPcf3x3
+							shadowPcf3x3,
 						)
 						shadowComputed = true
 					}
@@ -296,7 +294,7 @@ fun ShadeGeneralFlat(
 					ptBPtr[pi],
 					ptRangePtr[pi],
 					ptRangeSqPtr[pi],
-					ptInvRangePtr[pi]
+					ptInvRangePtr[pi],
 				)
 			}
 			outR += c.0
@@ -372,7 +370,7 @@ fun ShadeGeneralFlat(
 							lsy,
 							lsz,
 							shadowBias,
-							shadowPcf3x3
+							shadowPcf3x3,
 						)
 						shadowComputed = true
 					}
@@ -467,7 +465,7 @@ fun ShadeGeneralFlat(
 					ptBPtr[pi],
 					ptRangePtr[pi],
 					ptRangeSqPtr[pi],
-					ptInvRangePtr[pi]
+					ptInvRangePtr[pi],
 				)
 			}
 			outR += c.0

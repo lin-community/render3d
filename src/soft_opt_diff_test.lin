@@ -43,7 +43,7 @@ fun MaxChannelDiffRgb(a: U32, b: U32) -> I64 {
 }
 
 fun MakeDiffTestTexture(size: I64) -> Texture3d {
-	var px: List[U32] = List[U32].WithCapacity(size * size)
+	let px: List[U32] = List[U32].WithCapacity(size * size)
 	var y: I64 = 0
 	for y < size {
 		var x: I64 = 0
@@ -67,7 +67,7 @@ fun MakeDiffTestTexture(size: I64) -> Texture3d {
 }
 
 fun MakeSyntheticShadowBuf(size: I64) -> List[F32] {
-	var buf: List[F32] = List[F32].WithCapacity(size * size)
+	let buf: List[F32] = List[F32].WithCapacity(size * size)
 	var y: I64 = 0
 	for y < size {
 		var x: I64 = 0
@@ -106,7 +106,7 @@ fun RasterizeRefTriangle(
 	enableFog: Bool,
 	enableBilinear: Bool,
 	var depthBuf: List[F32],
-	var colorBuf: List[U32]
+	var colorBuf: List[U32],
 ) {
 	let wf = w as F32
 	let hf = h as F32
@@ -124,10 +124,10 @@ fun RasterizeRefTriangle(
 	if signedArea > -1e-5f32 && signedArea < 1e-5f32 {
 		return
 	}
-	var a = v0
-	var ax = sx0
-	var ay = sy0
-	var invWa = invW0
+	let a = v0
+	let ax = sx0
+	let ay = sy0
+	let invWa = invW0
 	var b = v1
 	var bx = sx1
 	var by = sy1
@@ -226,7 +226,7 @@ fun RasterizeRefTriangle(
 							shadowBias,
 							shadowPcf3x3,
 							enableFog,
-							enableBilinear
+							enableBilinear,
 						)
 						if transparent {
 							colorBuf.Set(idx, draw2d.AlphaBlendRgba(colorBuf[idx], shaded))
@@ -410,7 +410,7 @@ fun TestDifferential240RandomTrianglesVsReference(t: ^testing.Test) {
 
 			var refDepth: List[F32] = List[F32].WithCapacity(w * h)
 			var refColor: List[U32] = List[U32].WithCapacity(w * h)
-			var fastColor: List[U32] = List[U32].WithCapacity(w * h)
+			let fastColor: List[U32] = List[U32].WithCapacity(w * h)
 			var i: I64 = 0
 			for i < w * h {
 				refDepth.Push(1.0f32)
@@ -441,7 +441,7 @@ fun TestDifferential240RandomTrianglesVsReference(t: ^testing.Test) {
 				true,
 				true,
 				var refDepth,
-				var refColor
+				var refColor,
 			)
 
 			var prepMat = PreparedMaterial.FromMaterial(mat, scene.textures, true)
@@ -478,7 +478,7 @@ fun TestDifferential240RandomTrianglesVsReference(t: ^testing.Test) {
 									sSize,
 									sSizeF,
 									cPtr,
-									w
+									w,
 								)
 							}
 						} else {
@@ -501,7 +501,7 @@ fun TestDifferential240RandomTrianglesVsReference(t: ^testing.Test) {
 								sSize,
 								sSizeF,
 								cPtr,
-								w
+								w,
 							)
 						}
 					}
@@ -678,7 +678,7 @@ fun TestTopLeftSharedEdgeZeroCracksAndEarlyZ(t: ^testing.Test) {
 	let centerPx = surf.GetPixel(32, 32)
 	t.Assert(
 		draw2d.RgbaToR(centerPx) == 255u8 && draw2d.RgbaToB(centerPx) == 0u8,
-		"Early-Z failed: near red plane must win"
+		"Early-Z failed: near red plane must win",
 	)
 }
 

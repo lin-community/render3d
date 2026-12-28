@@ -42,7 +42,7 @@ fun ShadeFragmentFast(
 	shadowSize: I64,
 	shadowSizeF: F32,
 	shadowBias: F32,
-	shadowPcf3x3: Bool
+	shadowPcf3x3: Bool,
 ) -> U32 {
 	ShadeGeneralFlat(
 		mat.kind,
@@ -134,6 +134,6 @@ fun ShadeFragmentFast(
 		shadowSize,
 		shadowSizeF,
 		shadowBias,
-		shadowPcf3x3
+		shadowPcf3x3,
 	)
 }

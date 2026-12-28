@@ -29,17 +29,17 @@ fun BruteForceRaycast(mesh: Mesh3d, ray: vecmath.Ray3, maxDist: F64) -> ?F64 {
 		let v0 = vecmath.Vec3.New(
 			mesh.positions[i0 * 3] as F64,
 			mesh.positions[i0 * 3 + 1] as F64,
-			mesh.positions[i0 * 3 + 2] as F64
+			mesh.positions[i0 * 3 + 2] as F64,
 		)
 		let v1 = vecmath.Vec3.New(
 			mesh.positions[i1 * 3] as F64,
 			mesh.positions[i1 * 3 + 1] as F64,
-			mesh.positions[i1 * 3 + 2] as F64
+			mesh.positions[i1 * 3 + 2] as F64,
 		)
 		let v2 = vecmath.Vec3.New(
 			mesh.positions[i2 * 3] as F64,
 			mesh.positions[i2 * 3 + 1] as F64,
-			mesh.positions[i2 * 3 + 2] as F64
+			mesh.positions[i2 * 3 + 2] as F64,
 		)
 		let e1 = v1.Sub(v0)
 		let e2 = v2.Sub(v0)
@@ -86,7 +86,7 @@ fun TestRaceBvhConcurrentQueries(t: ^testing.Test) {
 			return
 		}
 	}
-	var tasks: List[Task[I64]] = []
+	let tasks: List[Task[I64]] = []
 	var g: I64 = 0
 	for g < 4 {
 		let workerId = g
@@ -254,7 +254,7 @@ fun TestAdversarialLimitsAndMalformedInputs(t: ^testing.Test) {
 	var dstN: List[F32] = [0.0f32, 0.0f32, 0.0f32]
 	let idMat: List[F32] = [
 		1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
-		0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32
+		0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
 	]
 	match ApplySkinningInto(
 		[1.0f32, 2.0f32, 3.0f32].AsSlice(),
@@ -263,7 +263,7 @@ fun TestAdversarialLimitsAndMalformedInputs(t: ^testing.Test) {
 		[1.0f32, 0.0f32, 0.0f32, 0.0f32].AsSlice(),
 		idMat.AsSlice(),
 		var dstP,
-		var dstN
+		var dstN,
 	) {
 		.Ok(_) => t.Fail("expected SkinningError for OOB joint index")
 		.Err(e) => t.Assert(e.kind == .SkinningError, "expected SkinningError")
@@ -275,7 +275,7 @@ fun TestAdversarialLimitsAndMalformedInputs(t: ^testing.Test) {
 		[1.0f32, 0.0f32, 0.0f32, 0.0f32].AsSlice(),
 		idMat.AsSlice(),
 		var dstP,
-		var dstN
+		var dstN,
 	) {
 		.Ok(_) => t.Fail("expected SkinningError for mismatched joints len")
 		.Err(e) => t.Assert(e.kind == .SkinningError, "expected SkinningError")
@@ -287,7 +287,7 @@ fun TestAdversarialLimitsAndMalformedInputs(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .OutOfBounds, "expected OutOfBounds")
 	}
 	let badMagic: List[U8] = [
-		0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+		0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 	]
 	match ParseLwg3Header(badMagic.AsSlice(), 1024) {
 		.Ok(_) => t.Fail("expected invalid magic error")
@@ -295,7 +295,7 @@ fun TestAdversarialLimitsAndMalformedInputs(t: ^testing.Test) {
 	}
 	let hugePayload: List[U8] = [
 		0x4Cu8, 0x57u8, 0x47u8, 0x33u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8,
-		0xFFu8, 0x0Fu8
+		0xFFu8, 0x0Fu8,
 	]
 	match ParseLwg3Header(hugePayload.AsSlice(), 1024) {
 		.Ok(_) => t.Fail("expected payload LimitExceeded")

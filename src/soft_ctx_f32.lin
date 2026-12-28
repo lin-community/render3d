@@ -69,7 +69,7 @@ const CF_CAMZ: I64 = 62
 const CF_COUNT: I64 = 63
 
 fun NewCtxF32() -> List[F32] {
-	var buf: List[F32] = List[F32].WithCapacity(CF_COUNT)
+	let buf: List[F32] = List[F32].WithCapacity(CF_COUNT)
 	var i: I64 = 0
 	for i < CF_COUNT {
 		buf.Push(0.0f32)

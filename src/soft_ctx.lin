@@ -238,7 +238,7 @@ fun UpdateDrawShaderCtx(
 	useShadow: Bool,
 	mat: ^PreparedMaterial,
 	lights: ^PreparedFrameLights,
-	var sm: PreparedShadowMatF32
+	var sm: PreparedShadowMatF32,
 ) {
 	let mKind = mat.kind
 	let ptCnt = lights.ptCount

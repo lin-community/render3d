@@ -84,7 +84,7 @@ fun RasterizeGeneralLoopNoGc(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	// Hoist ALL scalars out of ctx/mat/lights once before scanline loop (zero GcLoad per pixel).
 	let w = ctx.w
@@ -337,7 +337,7 @@ fun RasterizeGeneralLoopNoGc(
 							sSize,
 							sSizeF,
 							sBias,
-							sPcf
+							sPcf,
 						)
 						// SAFETY: x in [0, w), y in [0, h), validated against target bounds in RenderScene.
 						unsafe {
@@ -433,7 +433,7 @@ fun RasterizeGeneralLoopWrap(
 	minXi: I64,
 	maxXi: I64,
 	minYi: I64,
-	maxYi: I64
+	maxYi: I64,
 ) -> I64 {
 	let dLx = lights.dirLx
 	let dLy = lights.dirLy
@@ -534,7 +534,7 @@ fun RasterizeGeneralLoopWrap(
 					minXi,
 					maxXi,
 					minYi,
-					maxYi
+					maxYi,
 				)
 			}
 		}

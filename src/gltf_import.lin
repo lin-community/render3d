@@ -17,7 +17,7 @@ fun Mat4FromGltfF32(m: List[F32]) -> vecmath.Mat4 {
 	vecmath.Mat4.FromArray([
 		m[0] as F64, m[1] as F64, m[2] as F64, m[3] as F64, m[4] as F64, m[5] as F64, m[6] as F64,
 		m[7] as F64, m[8] as F64, m[9] as F64, m[10] as F64, m[11] as F64, m[12] as F64,
-		m[13] as F64, m[14] as F64, m[15] as F64
+		m[13] as F64, m[14] as F64, m[15] as F64,
 	])
 }
 
@@ -345,7 +345,7 @@ pub fun ApplySkinningInto(
 	weights: Slice[F32],
 	jointMatrices: Slice[F32],
 	var dstPositions: List[F32],
-	var dstNormals: List[F32]
+	var dstNormals: List[F32],
 ) -> Unit ! Render3dError {
 	if srcPositions.Len() % 3 != 0 {
 		return .Err(Render3dError.New(.SkinningError, "skinning: srcPositions length must be a multiple of 3"))

@@ -50,7 +50,7 @@ fun RayAabbNearDist(
 	invDir: vecmath.Vec3,
 	dirIsZero: Array[Bool, 3],
 	b: vecmath.Aabb3,
-	maxDist: F64
+	maxDist: F64,
 ) -> F64 {
 	var tMin: F64 = 0.0
 	var tMax: F64 = maxDist

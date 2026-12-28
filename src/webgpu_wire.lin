@@ -150,7 +150,7 @@ def Lwg3Writer {
 		width: U32,
 		height: U32,
 		flags: U32,
-		rgbaBytes: Slice[U8]
+		rgbaBytes: Slice[U8],
 	) -> Unit ! Render3dError {
 		let w = width as I64
 		let h = height as I64
@@ -189,7 +189,7 @@ def Lwg3Writer {
 		vpX: U32,
 		vpY: U32,
 		vpW: U32,
-		vpH: U32
+		vpH: U32,
 	) -> Unit ! Render3dError {
 		try self.ReserveExtra(37)
 		self.buf.Push(LWG3_OP_BEGIN_PASS)
@@ -265,7 +265,7 @@ def Lwg3Writer {
 		var self,
 		viewProjZO: vecmath.Mat4,
 		scene: Scene3d,
-		camPos: vecmath.Vec3
+		camPos: vecmath.Vec3,
 	) -> Unit ! Render3dError {
 		let lightCount = scene.lights.Len()
 		let extra = 1 + 64 + 16 + 32 + 4 + lightCount * 48
@@ -347,7 +347,7 @@ def Lwg3Writer {
 		ibId: U32,
 		indexCount: U32,
 		model: vecmath.Mat4,
-		normalMat: vecmath.Mat3
+		normalMat: vecmath.Mat3,
 	) -> Unit ! Render3dError {
 		try self.ReserveExtra(1 + 12 + 64 + 64)
 		self.buf.Push(LWG3_OP_DRAW_INDEXED)

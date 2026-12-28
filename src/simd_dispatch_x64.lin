@@ -53,7 +53,7 @@ fun TransformVerticesSoaScalar(
 	var dstX: List[F32],
 	var dstY: List[F32],
 	var dstZ: List[F32],
-	var dstW: List[F32]
+	var dstW: List[F32],
 ) {
 	let m00 = mat.m[0] as F32
 	let m10 = mat.m[1] as F32
@@ -95,7 +95,7 @@ fun TransformVerticesSoaSimd(
 	var dstX: List[F32],
 	var dstY: List[F32],
 	var dstZ: List[F32],
-	var dstW: List[F32]
+	var dstW: List[F32],
 ) {
 	if count <= 0 {
 		return

@@ -83,7 +83,7 @@ def Mesh3d {
 		normals: List[F32],
 		uvs: List[F32],
 		indices: List[U32],
-		limits: Render3dLimits
+		limits: Render3dLimits,
 	) -> Mesh3d ! Render3dError {
 		try limits.Validate()
 		if positions.Len() % 3 != 0 {
@@ -190,7 +190,7 @@ def Mesh3d {
 			let p = vecmath.Vec3.New(
 				self.positions[b] as F64,
 				self.positions[b + 1] as F64,
-				self.positions[b + 2] as F64
+				self.positions[b + 2] as F64,
 			)
 			let dSq = p.Sub(center).LenSq()
 			if dSq > maxDistSq {
@@ -223,17 +223,17 @@ def Mesh3d {
 			let p0 = vecmath.Vec3.New(
 				self.positions[i0 * 3] as F64,
 				self.positions[i0 * 3 + 1] as F64,
-				self.positions[i0 * 3 + 2] as F64
+				self.positions[i0 * 3 + 2] as F64,
 			)
 			let p1 = vecmath.Vec3.New(
 				self.positions[i1 * 3] as F64,
 				self.positions[i1 * 3 + 1] as F64,
-				self.positions[i1 * 3 + 2] as F64
+				self.positions[i1 * 3 + 2] as F64,
 			)
 			let p2 = vecmath.Vec3.New(
 				self.positions[i2 * 3] as F64,
 				self.positions[i2 * 3 + 1] as F64,
-				self.positions[i2 * 3 + 2] as F64
+				self.positions[i2 * 3 + 2] as F64,
 			)
 			let n = p1.Sub(p0).Cross(p2.Sub(p0)).Normalize()
 			let nx = n.x as F32
@@ -253,7 +253,9 @@ def Mesh3d {
 		i = 0
 		for i < vCount {
 			let vb = i * 3
-			let n = vecmath.Vec3.New(out[vb] as F64, out[vb + 1] as F64, out[vb + 2] as F64).Normalize()
+			let n = vecmath.Vec3
+				.New(out[vb] as F64, out[vb + 1] as F64, out[vb + 2] as F64)
+				.Normalize()
 			if n.LenSq() > 1e-12 {
 				out.Set(vb, n.x as F32)
 				out.Set(vb + 1, n.y as F32)
@@ -488,7 +490,7 @@ fun OrthographicZO(left: F64, right: F64, bottom: F64, top: F64, zNear: F64, zFa
 	}
 	vecmath.Mat4.FromArray([
 		2.0 / rl, 0.0, 0.0, 0.0, 0.0, 2.0 / tb, 0.0, 0.0, 0.0, 0.0, -1.0 / fnSpan, 0.0,
-		-(right + left) / rl, -(top + bottom) / tb, -zNear / fnSpan, 1.0
+		-(right + left) / rl, -(top + bottom) / tb, -zNear / fnSpan, 1.0,
 	])
 }
 

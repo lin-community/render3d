@@ -75,7 +75,7 @@ fun ShadeBlinnHfRaw(
 	vv: F32,
 	lsx: F32,
 	lsy: F32,
-	lsz: F32
+	lsz: F32,
 ) -> U32 {
 	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
 	let nx = nxIn * invN
@@ -101,7 +101,7 @@ fun ShadeBlinnHfRaw(
 				(flags & SF_TEX_REP) != 0,
 				(flags & SF_TEX_BIL) != 0,
 				uu,
-				vv
+				vv,
 			)
 			br *= tx.0
 			bg *= tx.1
@@ -128,7 +128,7 @@ fun ShadeBlinnHfRaw(
 					lsy,
 					lsz,
 					cPtr[CF_SBIAS],
-					(flags & SF_PCF3X3) != 0
+					(flags & SF_PCF3X3) != 0,
 				)
 			} else {
 				1.0f32
@@ -211,7 +211,7 @@ fun ShadePbrHfRaw(
 	vv: F32,
 	lsx: F32,
 	lsy: F32,
-	lsz: F32
+	lsz: F32,
 ) -> U32 {
 	let invN = FastInvSqrtF32(nxIn * nxIn + nyIn * nyIn + nzIn * nzIn)
 	let nx = nxIn * invN
@@ -237,7 +237,7 @@ fun ShadePbrHfRaw(
 				(flags & SF_TEX_REP) != 0,
 				(flags & SF_TEX_BIL) != 0,
 				uu,
-				vv
+				vv,
 			)
 			br *= tx.0
 			bg *= tx.1
@@ -266,7 +266,7 @@ fun ShadePbrHfRaw(
 					lsy,
 					lsz,
 					cPtr[CF_SBIAS],
-					(flags & SF_PCF3X3) != 0
+					(flags & SF_PCF3X3) != 0,
 				)
 			} else {
 				1.0f32

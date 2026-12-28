@@ -103,7 +103,7 @@ def RenderList {
 		self,
 		scene: Scene3d,
 		useZeroToOneDepth: Bool,
-		var dst: List[F32]
+		var dst: List[F32],
 	) -> Unit ! Render3dError {
 		let lightCount = scene.lights.Len()
 		if lightCount > scene.limits.maxLights {

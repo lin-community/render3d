@@ -62,7 +62,7 @@ fun ClipPolygonAgainstPlane(
 	inCount: I64,
 	var outVerts: Array[ClipVert, 8],
 	zNearEps: F32,
-	isWPlane: Bool
+	isWPlane: Bool,
 ) -> I64 {
 	if inCount <= 0 {
 		return 0
@@ -111,7 +111,7 @@ pub fun ClipTriangleNearZO(
 	v1: ClipVert,
 	v2: ClipVert,
 	zNearEps: F32,
-	var outVerts: Array[ClipVert, 8]
+	var outVerts: Array[ClipVert, 8],
 ) -> I64 {
 	// Fast path: all vertices strictly inside both planes
 	if v0.cw >= zNearEps && v1.cw >= zNearEps && v2.cw >= zNearEps && v0.cz >= 0.0f32 &&
@@ -127,7 +127,7 @@ pub fun ClipTriangleNearZO(
 		return 0
 	}
 	let z0 = ZeroClipVert()
-	var bufA: Array[ClipVert, 8] = [v0, v1, v2, z0, z0, z0, z0, z0]
+	let bufA: Array[ClipVert, 8] = [v0, v1, v2, z0, z0, z0, z0, z0]
 	var bufB: Array[ClipVert, 8] = [z0, z0, z0, z0, z0, z0, z0, z0]
 	let nW = ClipPolygonAgainstPlane(bufA, 3, var bufB, zNearEps, true)
 	if nW < 3 {

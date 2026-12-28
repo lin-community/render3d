@@ -37,7 +37,7 @@ struct SimdBenchState {
 }
 
 fun MakeBenchChecker(size: I64) -> Texture3d {
-	var px: List[U32] = List[U32].WithCapacity(size * size)
+	let px: List[U32] = List[U32].WithCapacity(size * size)
 	var y: I64 = 0
 	for y < size {
 		var x: I64 = 0
@@ -121,7 +121,7 @@ fun BenchSoftRenderTexturedCube320x180(b: ^testing.Bench) {
 		.Ok(r) => r
 		.Err(_) => return
 	}
-	var backing: List[U32] = List[U32].WithCapacity(w * h)
+	let backing: List[U32] = List[U32].WithCapacity(w * h)
 	var i: I64 = 0
 	for i < w * h {
 		backing.Push(0u32)
@@ -135,7 +135,7 @@ fun BenchSoftRenderTexturedCube320x180(b: ^testing.Bench) {
 		w: w
 		h: h
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let fb = st.backing
 		fixed (fb) {
 			// SAFETY: fb is pinned and holds w * h elements for the synchronous RenderScene call.
@@ -145,7 +145,7 @@ fun BenchSoftRenderTexturedCube320x180(b: ^testing.Bench) {
 			_ = st.renderer.RenderScene(var st.scene, st.cam, var surf)
 			b.Keep(surf.GetPixel(160, 90))
 		}
-	})
+	}
 }
 
 @Bench
@@ -206,7 +206,7 @@ fun BenchSoftRenderSphereShadow320x180(b: ^testing.Bench) {
 		.Ok(r) => r
 		.Err(_) => return
 	}
-	var backing: List[U32] = List[U32].WithCapacity(w * h)
+	let backing: List[U32] = List[U32].WithCapacity(w * h)
 	var i: I64 = 0
 	for i < w * h {
 		backing.Push(0u32)
@@ -220,7 +220,7 @@ fun BenchSoftRenderSphereShadow320x180(b: ^testing.Bench) {
 		w: w
 		h: h
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let fb = st.backing
 		fixed (fb) {
 			// SAFETY: fb is pinned and holds w * h elements for the synchronous RenderScene call.
@@ -230,7 +230,7 @@ fun BenchSoftRenderSphereShadow320x180(b: ^testing.Bench) {
 			_ = st.renderer.RenderScene(var st.scene, st.cam, var surf)
 			b.Keep(surf.GetPixel(160, 120))
 		}
-	})
+	}
 }
 
 @Bench
@@ -240,7 +240,7 @@ fun BenchBvhRaycast1000Rays(b: ^testing.Bench) {
 		.Ok(v) => v
 		.Err(_) => return
 	}
-	var rays: List[vecmath.Ray3] = List[vecmath.Ray3].WithCapacity(1000)
+	let rays: List[vecmath.Ray3] = List[vecmath.Ray3].WithCapacity(1000)
 	var seed: U64 = 0xDEADBEEF1234u64
 	var i: I64 = 0
 	for i < 1000 {
@@ -251,7 +251,7 @@ fun BenchBvhRaycast1000Rays(b: ^testing.Bench) {
 		rays.Push(vecmath.Ray3.New(vecmath.Vec3.New(ox, oy, 5.0), vecmath.Vec3.New(0.0, 0.0, -1.0)))
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		var hits: I64 = 0
 		var ri: I64 = 0
 		for ri < 1000 {
@@ -261,18 +261,18 @@ fun BenchBvhRaycast1000Rays(b: ^testing.Bench) {
 			ri += 1
 		}
 		b.Keep(hits)
-	})
+	}
 }
 
 @Bench
 fun BenchApplySkinning1000Verts(b: ^testing.Bench) {
 	let vCount: I64 = 1000
-	var srcPos: List[F32] = List[F32].WithCapacity(vCount * 3)
-	var srcNorm: List[F32] = List[F32].WithCapacity(vCount * 3)
-	var joints: List[U16] = List[U16].WithCapacity(vCount * 4)
-	var weights: List[F32] = List[F32].WithCapacity(vCount * 4)
-	var dstPos: List[F32] = List[F32].WithCapacity(vCount * 3)
-	var dstNorm: List[F32] = List[F32].WithCapacity(vCount * 3)
+	let srcPos: List[F32] = List[F32].WithCapacity(vCount * 3)
+	let srcNorm: List[F32] = List[F32].WithCapacity(vCount * 3)
+	let joints: List[U16] = List[U16].WithCapacity(vCount * 4)
+	let weights: List[F32] = List[F32].WithCapacity(vCount * 4)
+	let dstPos: List[F32] = List[F32].WithCapacity(vCount * 3)
+	let dstNorm: List[F32] = List[F32].WithCapacity(vCount * 3)
 	var i: I64 = 0
 	for i < vCount {
 		srcPos.Push(i as F32 * 0.01f32)
@@ -297,13 +297,13 @@ fun BenchApplySkinning1000Verts(b: ^testing.Bench) {
 		dstNorm.Push(0.0f32)
 		i += 1
 	}
-	var jointMats: List[F32] = List[F32].WithCapacity(64 * 16)
+	let jointMats: List[F32] = List[F32].WithCapacity(64 * 16)
 	var j: I64 = 0
 	for j < 64 {
 		let m = vecmath.Mat4.FromTRS(
 			vecmath.Vec3.New(0.1 * j as F64, 0.0, 0.0),
 			vecmath.Quat.FromEuler(0.1, 0.2, 0.0),
-			vecmath.Vec3.One()
+			vecmath.Vec3.One(),
 		)
 		var k: I64 = 0
 		for k < 16 {
@@ -321,7 +321,7 @@ fun BenchApplySkinning1000Verts(b: ^testing.Bench) {
 		dstPos: dstPos
 		dstNorm: dstNorm
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		_ = ApplySkinningInto(
 			st.srcPos.AsSlice(),
 			st.srcNorm.AsSlice(),
@@ -329,22 +329,22 @@ fun BenchApplySkinning1000Verts(b: ^testing.Bench) {
 			st.weights.AsSlice(),
 			st.jointMats.AsSlice(),
 			var st.dstPos,
-			var st.dstNorm
+			var st.dstNorm,
 		)
 		b.Keep(st.dstPos[0])
-	})
+	}
 }
 
 @Bench
 fun BenchTransformVerticesSimd4096(b: ^testing.Bench) {
 	let n: I64 = 4096
-	var sx: List[F32] = List[F32].WithCapacity(n)
-	var sy: List[F32] = List[F32].WithCapacity(n)
-	var sz: List[F32] = List[F32].WithCapacity(n)
-	var dx: List[F32] = List[F32].WithCapacity(n)
-	var dy: List[F32] = List[F32].WithCapacity(n)
-	var dz: List[F32] = List[F32].WithCapacity(n)
-	var dw: List[F32] = List[F32].WithCapacity(n)
+	let sx: List[F32] = List[F32].WithCapacity(n)
+	let sy: List[F32] = List[F32].WithCapacity(n)
+	let sz: List[F32] = List[F32].WithCapacity(n)
+	let dx: List[F32] = List[F32].WithCapacity(n)
+	let dy: List[F32] = List[F32].WithCapacity(n)
+	let dz: List[F32] = List[F32].WithCapacity(n)
+	let dw: List[F32] = List[F32].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {
 		sx.Push(i as F32 * 0.01f32)
@@ -356,7 +356,9 @@ fun BenchTransformVerticesSimd4096(b: ^testing.Bench) {
 		dw.Push(0.0f32)
 		i += 1
 	}
-	let mat = vecmath.Mat4.PerspectiveZO(0.85, 1.77, 0.1, 100.0).Mul(vecmath.Mat4.LookAt(vecmath.Vec3.New(2.0, 3.0, 5.0), vecmath.Vec3.Zero(), vecmath.Vec3.UnitY()))
+	let mat = vecmath.Mat4
+		.PerspectiveZO(0.85, 1.77, 0.1, 100.0)
+		.Mul(vecmath.Mat4.LookAt(vecmath.Vec3.New(2.0, 3.0, 5.0), vecmath.Vec3.Zero(), vecmath.Vec3.UnitY()))
 	let st = box SimdBenchState{
 		mat: mat
 		sx: sx
@@ -368,7 +370,7 @@ fun BenchTransformVerticesSimd4096(b: ^testing.Bench) {
 		dw: dw
 		n: n
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		TransformVerticesSoaSimd(
 			st.mat,
 			st.sx.AsSlice(),
@@ -378,10 +380,10 @@ fun BenchTransformVerticesSimd4096(b: ^testing.Bench) {
 			var st.dx,
 			var st.dy,
 			var st.dz,
-			var st.dw
+			var st.dw,
 		)
 		b.Keep(st.dx[0] + st.dw[st.n - 1])
-	})
+	}
 }
 
 @Bench
@@ -443,7 +445,7 @@ fun BenchSoftRenderSphereShadow640x360(b: ^testing.Bench) {
 		.Ok(r) => r
 		.Err(_) => return
 	}
-	var backing: List[U32] = List[U32].WithCapacity(w * h)
+	let backing: List[U32] = List[U32].WithCapacity(w * h)
 	var i: I64 = 0
 	for i < w * h {
 		backing.Push(0u32)
@@ -457,7 +459,7 @@ fun BenchSoftRenderSphereShadow640x360(b: ^testing.Bench) {
 		w: w
 		h: h
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let fb = st.backing
 		fixed (fb) {
 			// SAFETY: fb is pinned and holds w * h elements for the synchronous RenderScene call.
@@ -467,7 +469,7 @@ fun BenchSoftRenderSphereShadow640x360(b: ^testing.Bench) {
 			_ = st.renderer.RenderScene(var st.scene, st.cam, var surf)
 			b.Keep(surf.GetPixel(320, 240))
 		}
-	})
+	}
 }
 
 @Bench
@@ -551,7 +553,7 @@ fun BenchSoftRenderSceneMultiLightFog640x360(b: ^testing.Bench) {
 		.Ok(r) => r
 		.Err(_) => return
 	}
-	var backing: List[U32] = List[U32].WithCapacity(w * h)
+	let backing: List[U32] = List[U32].WithCapacity(w * h)
 	var i: I64 = 0
 	for i < w * h {
 		backing.Push(0u32)
@@ -565,7 +567,7 @@ fun BenchSoftRenderSceneMultiLightFog640x360(b: ^testing.Bench) {
 		w: w
 		h: h
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let fb = st.backing
 		fixed (fb) {
 			// SAFETY: fb is pinned and holds w * h elements for the synchronous RenderScene call.
@@ -575,5 +577,5 @@ fun BenchSoftRenderSceneMultiLightFog640x360(b: ^testing.Bench) {
 			_ = st.renderer.RenderScene(var st.scene, st.cam, var surf)
 			b.Keep(surf.GetPixel(320, 240))
 		}
-	})
+	}
 }

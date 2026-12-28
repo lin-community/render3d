@@ -31,7 +31,7 @@ fun AppendMeshTriangles(
 	nodeId: NodeId,
 	meshIndex: I32,
 	worldMatrix: vecmath.Mat4,
-	var tris: List[BvhTri3d]
+	var tris: List[BvhTri3d],
 ) -> Unit ! Render3dError {
 	let vCount = mesh.VertexCount()
 	if mesh.indices.Len() % 3 != 0 {
@@ -49,17 +49,17 @@ fun AppendMeshTriangles(
 		let v0 = worldMatrix.TransformPoint3(vecmath.Vec3.New(
 			mesh.positions[i0 * 3] as F64,
 			mesh.positions[i0 * 3 + 1] as F64,
-			mesh.positions[i0 * 3 + 2] as F64
+			mesh.positions[i0 * 3 + 2] as F64,
 		))
 		let v1 = worldMatrix.TransformPoint3(vecmath.Vec3.New(
 			mesh.positions[i1 * 3] as F64,
 			mesh.positions[i1 * 3 + 1] as F64,
-			mesh.positions[i1 * 3 + 2] as F64
+			mesh.positions[i1 * 3 + 2] as F64,
 		))
 		let v2 = worldMatrix.TransformPoint3(vecmath.Vec3.New(
 			mesh.positions[i2 * 3] as F64,
 			mesh.positions[i2 * 3 + 1] as F64,
-			mesh.positions[i2 * 3 + 2] as F64
+			mesh.positions[i2 * 3 + 2] as F64,
 		))
 		let e1 = v1.Sub(v0)
 		let e2 = v2.Sub(v0)
@@ -321,7 +321,7 @@ def Bvh3d {
 		mesh: Mesh3d,
 		nodeId: NodeId,
 		meshIndex: I32,
-		worldMatrix: vecmath.Mat4
+		worldMatrix: vecmath.Mat4,
 	) -> Bvh3d ! Render3dError {
 		var tris: List[BvhTri3d] = List[BvhTri3d].WithCapacity(mesh.TriangleCount())
 		try AppendMeshTriangles(mesh, nodeId, meshIndex, worldMatrix, var tris)
@@ -356,12 +356,12 @@ def Bvh3d {
 			return EmptyPickHit()
 		}
 		let dirZero: Array[Bool, 3] = [
-			math.Abs(d.x) <= 1e-12, math.Abs(d.y) <= 1e-12, math.Abs(d.z) <= 1e-12
+			math.Abs(d.x) <= 1e-12, math.Abs(d.y) <= 1e-12, math.Abs(d.z) <= 1e-12,
 		]
 		let invDir = vecmath.Vec3.New(
 			if dirZero[0] { 0.0 } else { 1.0 / d.x },
 			if dirZero[1] { 0.0 } else { 1.0 / d.y },
-			if dirZero[2] { 0.0 } else { 1.0 / d.z }
+			if dirZero[2] { 0.0 } else { 1.0 / d.z },
 		)
 		var bestDist = maxDistance
 		var bestHit = EmptyPickHit()
@@ -468,7 +468,7 @@ def Bvh3d {
 		center: vecmath.Vec3,
 		radius: F64,
 		displacement: vecmath.Vec3,
-		maxIters: I64
+		maxIters: I64,
 	) -> vecmath.Vec3 {
 		var pos = center.Add(displacement)
 		let iters = math.ClampI64(maxIters, 1, 16)
