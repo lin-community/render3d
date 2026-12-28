@@ -365,42 +365,85 @@ def Bvh3d {
 		)
 		var bestDist = maxDistance
 		var bestHit = EmptyPickHit()
-		let stack: List[I32] = List[I32].WithCapacity(64)
-		stack.Push(self.root)
-		for stack.Len() > 0 {
-			match stack.Pop() {
-				.Some(nIdx) => {
-					let node = self.nodes[nIdx as I64]
-					let tBox = RayAabbNearDist(ray.origin, invDir, dirZero, node.bounds, bestDist)
-					if tBox < 0.0 || tBox > bestDist {
-						continue
-					}
-					if node.count > 0 {
-						let first = node.leftOrFirst as I64
-						var k: I64 = 0
-						for k < node.count as I64 {
-							let tri = self.tris[self.triOrder[first + k] as I64]
-							match IntersectTriMollerTrumbore(ray.origin, d, tri, bestDist) {
-								.Some(h) => {
-									if h.distance < bestDist {
-										bestDist = h.distance
-										bestHit = h
-									}
-								}
-								.None => {}
+		var stackArr: Array[I32, 64] = Array.Zero()
+		var sp: I64 = 1
+		stackArr[0] = self.root
+		var overflowStack: ?List[I32] = .None
+		let nodes = self.nodes
+		let tris = self.tris
+		let triOrder = self.triOrder
+		for sp > 0 ||
+				(match overflowStack {
+				.Some(ov) => ov.Len() > 0
+				.None => false
+			}) {
+			var nIdx: I32 = 0
+			if sp > 0 {
+				sp -= 1
+				nIdx = stackArr[sp]
+			} else {
+				match overflowStack {
+					.Some(ov) => {
+						match ov.Pop() {
+							.Some(v) => {
+								nIdx = v
 							}
-							k += 1
+							.None => continue
 						}
+					}
+					.None => continue
+				}
+			}
+			let node = nodes[nIdx as I64]
+			let tBox = RayAabbNearDist(ray.origin, invDir, dirZero, node.bounds, bestDist)
+			if tBox < 0.0 || tBox > bestDist {
+				continue
+			}
+			if node.count > 0 {
+				let first = node.leftOrFirst as I64
+				var k: I64 = 0
+				for k < node.count as I64 {
+					let tri = tris[triOrder[first + k] as I64]
+					match IntersectTriMollerTrumbore(ray.origin, d, tri, bestDist) {
+						.Some(h) => {
+							if h.distance < bestDist {
+								bestDist = h.distance
+								bestHit = h
+							}
+						}
+						.None => {}
+					}
+					k += 1
+				}
+			} else {
+				if node.leftOrFirst >= 0 {
+					if sp < 64 {
+						stackArr[sp] = node.leftOrFirst
+						sp += 1
 					} else {
-						if node.leftOrFirst >= 0 {
-							stack.Push(node.leftOrFirst)
-						}
-						if node.right >= 0 {
-							stack.Push(node.right)
+						match overflowStack {
+							.Some(ov) => ov.Push(node.leftOrFirst)
+							.None => {
+								let ov: List[I32] = [node.leftOrFirst]
+								overflowStack = .Some(ov)
+							}
 						}
 					}
 				}
-				.None => {}
+				if node.right >= 0 {
+					if sp < 64 {
+						stackArr[sp] = node.right
+						sp += 1
+					} else {
+						match overflowStack {
+							.Some(ov) => ov.Push(node.right)
+							.None => {
+								let ov: List[I32] = [node.right]
+								overflowStack = .Some(ov)
+							}
+						}
+					}
+				}
 			}
 		}
 		bestHit
