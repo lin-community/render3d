@@ -1,6 +1,6 @@
 [package]
 name = "render3d"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin 3D scene graph, glTF skinning, BVH picking, 2x2-quad SIMD software rasterizer, and LWG3 WebGPU wire encoder."

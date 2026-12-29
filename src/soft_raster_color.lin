@@ -235,13 +235,11 @@ def SoftRenderer3d {
 		if fm == 1i32 {
 			self.lastPixelsShaded += RasterizeBlinnDirLoopNoGc(
 				ctx,
+				cPtr,
 				dPtr,
 				sPtr,
 				bPtr,
 				texPtr,
-				camX,
-				camY,
-				camZ,
 				ax,
 				ay,
 				az,
@@ -299,13 +297,11 @@ def SoftRenderer3d {
 		} else if fm == 2i32 {
 			self.lastPixelsShaded += RasterizePbrDirLoopNoGc(
 				ctx,
+				cPtr,
 				dPtr,
 				sPtr,
 				bPtr,
 				texPtr,
-				camX,
-				camY,
-				camZ,
 				ax,
 				ay,
 				az,

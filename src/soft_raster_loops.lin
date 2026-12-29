@@ -1,8 +1,9 @@
-//! `@NoGC` mode-specialized tight scanline loops (`solidUnlit`, `blinnDir0`, `pbrDir0`).
-//! Hoists all `ctx.*` scalars out of pixel loops and avoids `var self` / GC safepoint polls
-//! inside `for x <= maxXi`, returning `pxShaded`.
+//! `@NoGC` mode-specialized 4-pixel-wide `F32x4` SIMD scanline loops (`solidUnlit`, `blinnDir0`, `pbrDir0`).
+//! Uses exact Top-Left horizontal span clipping + linearized attribute gradients + 4-wide NEON/SSE shading.
 
 @file:NoGC
+
+import core.simd
 
 @NoGC
 fun RasterizeSolidUnlitLoopNoGc(
@@ -36,6 +37,21 @@ fun RasterizeSolidUnlitLoopNoGc(
 	let e1Dy = cx - ax
 	let e2Dx = by - ay
 	let e2Dy = ax - bx
+	let invE0Dx = if e0Dx != 0.0f32 {
+		1.0f32 / e0Dx
+	} else {
+		0.0f32
+	}
+	let invE1Dx = if e1Dx != 0.0f32 {
+		1.0f32 / e1Dx
+	} else {
+		0.0f32
+	}
+	let invE2Dx = if e2Dx != 0.0f32 {
+		1.0f32 / e2Dx
+	} else {
+		0.0f32
+	}
 	let dzDx = (e0Dx * az + e1Dx * bz + e2Dx * cz) * invArea
 	let dzDy = (e0Dy * az + e1Dy * bz + e2Dy * cz) * invArea
 	let pxStart = minXi as F32 + 0.5f32
@@ -44,40 +60,45 @@ fun RasterizeSolidUnlitLoopNoGc(
 	var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, pyStart)
 	var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, pyStart)
 	var rowZ = (rowE0 * az + rowE1 * bz + rowE2 * cz) * invArea
+	let spanW = maxXi - minXi
 	var pxShaded: I64 = 0
 	var y = minYi
 	for y <= maxYi {
-		var w0 = rowE0
-		var w1 = rowE1
-		var w2 = rowE2
-		var z = rowZ
-		let rowOff = y * w
-		let dstRow = y * stride
-		var entered = false
-		var x = minXi
-		for x <= maxXi {
-			let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
-			let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
-			let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
-			if in0 && in1 && in2 {
-				entered = true
-				let dIdx = rowOff + x
-				// SAFETY: x in [0, w), y in [0, h), dPtr/bPtr valid for w*h / h*stride elems.
-				unsafe {
+		let span = ComputeSpanRow(
+			rowE0,
+			rowE1,
+			rowE2,
+			e0Dx,
+			e1Dx,
+			e2Dx,
+			invE0Dx,
+			invE1Dx,
+			invE2Dx,
+			tl0,
+			tl1,
+			tl2,
+			spanW,
+		)
+		if span.0 <= span.1 {
+			let xStart = minXi + span.0
+			let xEnd = minXi + span.1
+			let rowOff = y * w
+			let dstRow = y * stride
+			var z = rowZ + span.0 as F32 * dzDx
+			var x = xStart
+			// SAFETY: x in [0, w), y in [0, h), dPtr/bPtr valid for w*h / h*stride elems.
+			unsafe {
+				for x <= xEnd {
+					let dIdx = rowOff + x
 					if z >= 0.0f32 && z <= 1.0f32 && z < dPtr[dIdx] {
 						bPtr[dstRow + x] = solidCol
 						dPtr[dIdx] = z
 						pxShaded += 1
 					}
+					z += dzDx
+					x += 1
 				}
-			} else if entered {
-				break
 			}
-			w0 += e0Dx
-			w1 += e1Dx
-			w2 += e2Dx
-			z += dzDx
-			x += 1
 		}
 		rowE0 += e0Dy
 		rowE1 += e1Dy
@@ -91,13 +112,11 @@ fun RasterizeSolidUnlitLoopNoGc(
 @NoGC
 fun RasterizeBlinnDirLoopNoGc(
 	ctx: ^DrawShaderCtx,
+	cPtr: *F32,
 	dPtr: *F32,
 	sPtr: *F32,
 	bPtr: *U32,
 	texPtr: *U32,
-	camX: F32,
-	camY: F32,
-	camZ: F32,
 	ax: F32,
 	ay: F32,
 	az: F32,
@@ -152,42 +171,12 @@ fun RasterizeBlinnDirLoopNoGc(
 	minYi: I64,
 	maxYi: I64,
 ) -> I64 {
-	// Hoist ALL ctx.* fields into local scalars before the scanline loop (zero GcLoad per pixel).
 	let w = ctx.w
 	let stride = ctx.stride
-	let needUv = ctx.needUv
-	let needSh = ctx.dir0UseSh
-	let mBr = ctx.mBr
-	let mBg = ctx.mBg
-	let mBb = ctx.mBb
-	let mBa = ctx.mBa
-	let mSr = ctx.mSr
-	let mSg = ctx.mSg
-	let mSb = ctx.mSb
-	let mSh = ctx.mSh
-	let mShI = ctx.mShI
-	let mHasSpec = ctx.mHasSpec
-	let ambR = ctx.ambR
-	let ambG = ctx.ambG
-	let ambB = ctx.ambB
-	let d0Lx = ctx.d0Lx
-	let d0Ly = ctx.d0Ly
-	let d0Lz = ctx.d0Lz
-	let d0R = ctx.d0R
-	let d0G = ctx.d0G
-	let d0B = ctx.d0B
-	let tw = ctx.tw
-	let th = ctx.th
-	let twf = ctx.twf
-	let thf = ctx.thf
-	let twm1f = ctx.twm1f
-	let thm1f = ctx.thm1f
-	let tRep = ctx.tRep
-	let tBil = ctx.tBil
-	let sSize = ctx.shadowSize
-	let sSizeF = ctx.shadowSizeF
-	let sBias = ctx.shadowBias
-	let sPcf = ctx.shadowPcf3x3
+	let flags = PackShaderFlags(ctx)
+	let texWH = PackTexWH(ctx)
+	let needUv = (flags & SF_NEED_UV) != 0
+	let needSh = (flags & SF_NEED_SH) != 0
 
 	let e0Dx = cy - by
 	let e0Dy = bx - cx
@@ -195,128 +184,281 @@ fun RasterizeBlinnDirLoopNoGc(
 	let e1Dy = cx - ax
 	let e2Dx = by - ay
 	let e2Dy = ax - bx
+	let invE0Dx = if e0Dx != 0.0f32 {
+		1.0f32 / e0Dx
+	} else {
+		0.0f32
+	}
+	let invE1Dx = if e1Dx != 0.0f32 {
+		1.0f32 / e1Dx
+	} else {
+		0.0f32
+	}
+	let invE2Dx = if e2Dx != 0.0f32 {
+		1.0f32 / e2Dx
+	} else {
+		0.0f32
+	}
+
+	// Linearized per-pixel screen-space gradients.
+	let e1i = e1Dx * invArea
+	let e2i = e2Dx * invArea
 	let dzDx = (e0Dx * az + e1Dx * bz + e2Dx * cz) * invArea
 	let dzDy = (e0Dy * az + e1Dy * bz + e2Dy * cz) * invArea
+	let dInvWDx = e1i * dInvWba + e2i * dInvWca
+	let dWxDx = e1i * dWxBa + e2i * dWxCa
+	let dWyDx = e1i * dWyBa + e2i * dWyCa
+	let dWzDx = e1i * dWzBa + e2i * dWzCa
+	let dNxDx = e1i * dNxBa + e2i * dNxCa
+	let dNyDx = e1i * dNyBa + e2i * dNyCa
+	let dNzDx = e1i * dNzBa + e2i * dNzCa
+	let dUDx = e1i * dUBa + e2i * dUCa
+	let dVDx = e1i * dVBa + e2i * dVCa
+	let dLsxDx = e1i * dLsxBa + e2i * dLsxCa
+	let dLsyDx = e1i * dLsyBa + e2i * dLsyCa
+	let dLszDx = e1i * dLszBa + e2i * dLszCa
+
+	let v0123 = simd.F32x4.New(0.0f32, 1.0f32, 2.0f32, 3.0f32)
+	let vOne = simd.F32x4.Splat(1.0f32)
+	let vEps = simd.F32x4.Splat(1e-12f32)
+	let vDz4 = simd.F32x4.Splat(dzDx * 4.0f32)
+	let vDInvW4 = simd.F32x4.Splat(dInvWDx * 4.0f32)
+	let vDWx4 = simd.F32x4.Splat(dWxDx * 4.0f32)
+	let vDWy4 = simd.F32x4.Splat(dWyDx * 4.0f32)
+	let vDWz4 = simd.F32x4.Splat(dWzDx * 4.0f32)
+	let vDNx4 = simd.F32x4.Splat(dNxDx * 4.0f32)
+	let vDNy4 = simd.F32x4.Splat(dNyDx * 4.0f32)
+	let vDNz4 = simd.F32x4.Splat(dNzDx * 4.0f32)
+	let vDU4 = simd.F32x4.Splat(dUDx * 4.0f32)
+	let vDV4 = simd.F32x4.Splat(dVDx * 4.0f32)
+	let vDLsx4 = simd.F32x4.Splat(dLsxDx * 4.0f32)
+	let vDLsy4 = simd.F32x4.Splat(dLsyDx * 4.0f32)
+	let vDLsz4 = simd.F32x4.Splat(dLszDx * 4.0f32)
+
 	let pxStart = minXi as F32 + 0.5f32
 	let pyStart = minYi as F32 + 0.5f32
 	var rowE0 = EdgeFn(bx, by, cx, cy, pxStart, pyStart)
 	var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, pyStart)
 	var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, pyStart)
 	var rowZ = (rowE0 * az + rowE1 * bz + rowE2 * cz) * invArea
+	let spanW = maxXi - minXi
 	var pxShaded: I64 = 0
 	var y = minYi
 	for y <= maxYi {
-		var w0 = rowE0
-		var w1 = rowE1
-		var w2 = rowE2
-		var z = rowZ
-		let rowOff = y * w
-		let dstRow = y * stride
-		var entered = false
-		var x = minXi
-		for x <= maxXi {
-			let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
-			let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
-			let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
-			if in0 && in1 && in2 {
-				entered = true
-				let dIdx = rowOff + x
-				// SAFETY: x in [0, w), y in [0, h), dPtr pinned for w * h elems.
-				if z >= 0.0f32 && z <= 1.0f32 && z < unsafe { dPtr[dIdx] } {
-					let l1 = w1 * invArea
-					let l2 = w2 * invArea
-					let invWp = invWa + l1 * dInvWba + l2 * dInvWca
-					if invWp > 1e-12f32 {
-						let wp = 1.0f32 / invWp
-						let wx = (awx + l1 * dWxBa + l2 * dWxCa) * wp
-						let wy = (awy + l1 * dWyBa + l2 * dWyCa) * wp
-						let wz = (awz + l1 * dWzBa + l2 * dWzCa) * wp
-						let nx = (anx + l1 * dNxBa + l2 * dNxCa) * wp
-						let ny = (any + l1 * dNyBa + l2 * dNyCa) * wp
-						let nz = (anz + l1 * dNzBa + l2 * dNzCa) * wp
-						let lsx = if needSh {
-							(alsx + l1 * dLsxBa + l2 * dLsxCa) * wp
-						} else {
-							-1.0f32
-						}
-						let lsy = if needSh {
-							(alsy + l1 * dLsyBa + l2 * dLsyCa) * wp
-						} else {
-							-1.0f32
-						}
-						let lsz = if needSh {
-							(alsz + l1 * dLszBa + l2 * dLszCa) * wp
-						} else {
-							0.0f32
-						}
-						var br = mBr
-						var bg = mBg
-						var bb = mBb
-						var ba = mBa
-						if needUv {
-							let uu = (au + l1 * dUBa + l2 * dUCa) * wp
-							let vv = (av + l1 * dVBa + l2 * dVCa) * wp
-							let tx = SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, tRep, tBil, uu, vv)
-							br *= tx.0
-							bg *= tx.1
-							bb *= tx.2
-							ba *= tx.3
-						}
-						let shaded = ShadeBlinnSingleDir(
-							br,
-							bg,
-							bb,
-							ba,
-							mSr,
-							mSg,
-							mSb,
-							mSh,
-							mShI,
-							mHasSpec,
-							ambR,
-							ambG,
-							ambB,
-							d0Lx,
-							d0Ly,
-							d0Lz,
-							d0R,
-							d0G,
-							d0B,
-							camX,
-							camY,
-							camZ,
-							wx,
-							wy,
-							wz,
-							nx,
-							ny,
-							nz,
-							lsx,
-							lsy,
-							lsz,
-							needSh,
-							sPtr,
-							sSize,
-							sSizeF,
-							sBias,
-							sPcf,
-						)
-						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
-						unsafe {
-							bPtr[dstRow + x] = shaded
-							dPtr[dIdx] = z
-						}
-						pxShaded += 1
-					}
-				}
-			} else if entered {
-				break
+		let span = ComputeSpanRow(
+			rowE0,
+			rowE1,
+			rowE2,
+			e0Dx,
+			e1Dx,
+			e2Dx,
+			invE0Dx,
+			invE1Dx,
+			invE2Dx,
+			tl0,
+			tl1,
+			tl2,
+			spanW,
+		)
+		if span.0 <= span.1 {
+			let lo = span.0
+			let xStart = minXi + lo
+			let xEnd = minXi + span.1
+			let rowOff = y * w
+			let dstRow = y * stride
+			let lof = lo as F32
+			let l1 = (rowE1 + lof * e1Dx) * invArea
+			let l2 = (rowE2 + lof * e2Dx) * invArea
+			var z = rowZ + lof * dzDx
+			var invW = invWa + l1 * dInvWba + l2 * dInvWca
+			var wxW = awx + l1 * dWxBa + l2 * dWxCa
+			var wyW = awy + l1 * dWyBa + l2 * dWyCa
+			var wzW = awz + l1 * dWzBa + l2 * dWzCa
+			var nxW = anx + l1 * dNxBa + l2 * dNxCa
+			var nyW = any + l1 * dNyBa + l2 * dNyCa
+			var nzW = anz + l1 * dNzBa + l2 * dNzCa
+			var uW = if needUv {
+				au + l1 * dUBa + l2 * dUCa
+			} else {
+				0.0f32
 			}
-			w0 += e0Dx
-			w1 += e1Dx
-			w2 += e2Dx
-			z += dzDx
-			x += 1
+			var vW = if needUv {
+				av + l1 * dVBa + l2 * dVCa
+			} else {
+				0.0f32
+			}
+			var lsxW = if needSh {
+				alsx + l1 * dLsxBa + l2 * dLsxCa
+			} else {
+				0.0f32
+			}
+			var lsyW = if needSh {
+				alsy + l1 * dLsyBa + l2 * dLsyCa
+			} else {
+				0.0f32
+			}
+			var lszW = if needSh {
+				alsz + l1 * dLszBa + l2 * dLszCa
+			} else {
+				0.0f32
+			}
+
+			var x = xStart
+			if x + 4 <= xEnd + 1 {
+				var vz = simd.F32x4.Splat(dzDx).Fma(v0123, simd.F32x4.Splat(z))
+				var vInvW = simd.F32x4.Splat(dInvWDx).Fma(v0123, simd.F32x4.Splat(invW))
+				var vWxW = simd.F32x4.Splat(dWxDx).Fma(v0123, simd.F32x4.Splat(wxW))
+				var vWyW = simd.F32x4.Splat(dWyDx).Fma(v0123, simd.F32x4.Splat(wyW))
+				var vWzW = simd.F32x4.Splat(dWzDx).Fma(v0123, simd.F32x4.Splat(wzW))
+				var vNxW = simd.F32x4.Splat(dNxDx).Fma(v0123, simd.F32x4.Splat(nxW))
+				var vNyW = simd.F32x4.Splat(dNyDx).Fma(v0123, simd.F32x4.Splat(nyW))
+				var vNzW = simd.F32x4.Splat(dNzDx).Fma(v0123, simd.F32x4.Splat(nzW))
+				var vUW = simd.F32x4.Splat(dUDx).Fma(v0123, simd.F32x4.Splat(uW))
+				var vVW = simd.F32x4.Splat(dVDx).Fma(v0123, simd.F32x4.Splat(vW))
+				var vLsxW = simd.F32x4.Splat(dLsxDx).Fma(v0123, simd.F32x4.Splat(lsxW))
+				var vLsyW = simd.F32x4.Splat(dLsyDx).Fma(v0123, simd.F32x4.Splat(lsyW))
+				var vLszW = simd.F32x4.Splat(dLszDx).Fma(v0123, simd.F32x4.Splat(lszW))
+				let limit4 = xEnd - 2
+				for x < limit4 {
+					// SAFETY: x..x+3 in [0, w), y in [0, h); dPtr pinned for w * h elems.
+					let oldZ = unsafe { simd.F32x4.Load(dPtr + rowOff + x) }
+					var mask: I64 = 0
+					if vz.x0 >= 0.0f32 && vz.x0 <= 1.0f32 && vz.x0 < oldZ.x0 && vInvW.x0 > 1e-12f32 {
+						mask |= 1
+					}
+					if vz.x1 >= 0.0f32 && vz.x1 <= 1.0f32 && vz.x1 < oldZ.x1 && vInvW.x1 > 1e-12f32 {
+						mask |= 2
+					}
+					if vz.x2 >= 0.0f32 && vz.x2 <= 1.0f32 && vz.x2 < oldZ.x2 && vInvW.x2 > 1e-12f32 {
+						mask |= 4
+					}
+					if vz.x3 >= 0.0f32 && vz.x3 <= 1.0f32 && vz.x3 < oldZ.x3 && vInvW.x3 > 1e-12f32 {
+						mask |= 8
+					}
+					if mask != 0 {
+						let vWp = vOne.Div(vEps.Max(vInvW))
+						pxShaded += ShadeBlinnDirQuad(
+							cPtr,
+							texPtr,
+							sPtr,
+							bPtr,
+							dPtr,
+							dstRow + x,
+							rowOff + x,
+							flags,
+							texWH,
+							mask,
+							vz,
+							vWxW.Mul(vWp),
+							vWyW.Mul(vWp),
+							vWzW.Mul(vWp),
+							vNxW.Mul(vWp),
+							vNyW.Mul(vWp),
+							vNzW.Mul(vWp),
+							if needUv {
+								vUW.Mul(vWp)
+							} else {
+								simd.F32x4.Zero()
+							},
+							if needUv {
+								vVW.Mul(vWp)
+							} else {
+								simd.F32x4.Zero()
+							},
+							if needSh {
+								vLsxW.Mul(vWp)
+							} else {
+								simd.F32x4.Splat(-1.0f32)
+							},
+							if needSh {
+								vLsyW.Mul(vWp)
+							} else {
+								simd.F32x4.Splat(-1.0f32)
+							},
+							if needSh {
+								vLszW.Mul(vWp)
+							} else {
+								simd.F32x4.Zero()
+							},
+						)
+					}
+					vz = vz.Add(vDz4)
+					vInvW = vInvW.Add(vDInvW4)
+					vWxW = vWxW.Add(vDWx4)
+					vWyW = vWyW.Add(vDWy4)
+					vWzW = vWzW.Add(vDWz4)
+					vNxW = vNxW.Add(vDNx4)
+					vNyW = vNyW.Add(vDNy4)
+					vNzW = vNzW.Add(vDNz4)
+					if needUv {
+						vUW = vUW.Add(vDU4)
+						vVW = vVW.Add(vDV4)
+					}
+					if needSh {
+						vLsxW = vLsxW.Add(vDLsx4)
+						vLsyW = vLsyW.Add(vDLsy4)
+						vLszW = vLszW.Add(vDLsz4)
+					}
+					x += 4
+				}
+				z = vz.x0
+				invW = vInvW.x0
+				wxW = vWxW.x0
+				wyW = vWyW.x0
+				wzW = vWzW.x0
+				nxW = vNxW.x0
+				nyW = vNyW.x0
+				nzW = vNzW.x0
+				uW = vUW.x0
+				vW = vVW.x0
+				lsxW = vLsxW.x0
+				lsyW = vLsyW.x0
+				lszW = vLszW.x0
+			}
+			for x <= xEnd {
+				let dIdx = rowOff + x
+				// SAFETY: x in [0, w), y in [0, h); dPtr/bPtr pinned for w*h / h*stride elems.
+				if z >= 0.0f32 && z <= 1.0f32 && z < unsafe { dPtr[dIdx] } && invW > 1e-12f32 {
+					let wp = 1.0f32 / invW
+					let shaded = ShadeBlinnHfRaw(
+						cPtr,
+						texPtr,
+						sPtr,
+						flags,
+						texWH,
+						wxW * wp,
+						wyW * wp,
+						wzW * wp,
+						nxW * wp,
+						nyW * wp,
+						nzW * wp,
+						if needUv { uW * wp } else { 0.0f32 },
+						if needUv { vW * wp } else { 0.0f32 },
+						if needSh { lsxW * wp } else { -1.0f32 },
+						if needSh { lsyW * wp } else { -1.0f32 },
+						if needSh { lszW * wp } else { 0.0f32 },
+					)
+					unsafe {
+						bPtr[dstRow + x] = shaded
+						dPtr[dIdx] = z
+					}
+					pxShaded += 1
+				}
+				z += dzDx
+				invW += dInvWDx
+				wxW += dWxDx
+				wyW += dWyDx
+				wzW += dWzDx
+				nxW += dNxDx
+				nyW += dNyDx
+				nzW += dNzDx
+				uW += dUDx
+				vW += dVDx
+				lsxW += dLsxDx
+				lsyW += dLsyDx
+				lszW += dLszDx
+				x += 1
+			}
 		}
 		rowE0 += e0Dy
 		rowE1 += e1Dy
@@ -330,13 +472,11 @@ fun RasterizeBlinnDirLoopNoGc(
 @NoGC
 fun RasterizePbrDirLoopNoGc(
 	ctx: ^DrawShaderCtx,
+	cPtr: *F32,
 	dPtr: *F32,
 	sPtr: *F32,
 	bPtr: *U32,
 	texPtr: *U32,
-	camX: F32,
-	camY: F32,
-	camZ: F32,
 	ax: F32,
 	ay: F32,
 	az: F32,
@@ -391,43 +531,12 @@ fun RasterizePbrDirLoopNoGc(
 	minYi: I64,
 	maxYi: I64,
 ) -> I64 {
-	// Hoist ALL ctx.* fields into local scalars before the scanline loop (zero GcLoad per pixel).
 	let w = ctx.w
 	let stride = ctx.stride
-	let needUv = ctx.needUv
-	let needSh = ctx.dir0UseSh
-	let mBr = ctx.mBr
-	let mBg = ctx.mBg
-	let mBb = ctx.mBb
-	let mBa = ctx.mBa
-	let mMet = ctx.mMet
-	let mKd = ctx.mKd
-	let mKs = ctx.mKs
-	let mOmk = ctx.mOmk
-	let mA2 = ctx.mA2
-	let mA2m1 = ctx.mA2m1
-	let mAmbF = ctx.mAmbF
-	let ambR = ctx.ambR
-	let ambG = ctx.ambG
-	let ambB = ctx.ambB
-	let d0Lx = ctx.d0Lx
-	let d0Ly = ctx.d0Ly
-	let d0Lz = ctx.d0Lz
-	let d0R = ctx.d0R
-	let d0G = ctx.d0G
-	let d0B = ctx.d0B
-	let tw = ctx.tw
-	let th = ctx.th
-	let twf = ctx.twf
-	let thf = ctx.thf
-	let twm1f = ctx.twm1f
-	let thm1f = ctx.thm1f
-	let tRep = ctx.tRep
-	let tBil = ctx.tBil
-	let sSize = ctx.shadowSize
-	let sSizeF = ctx.shadowSizeF
-	let sBias = ctx.shadowBias
-	let sPcf = ctx.shadowPcf3x3
+	let flags = PackShaderFlags(ctx)
+	let texWH = PackTexWH(ctx)
+	let needUv = (flags & SF_NEED_UV) != 0
+	let needSh = (flags & SF_NEED_SH) != 0
 
 	let e0Dx = cy - by
 	let e0Dy = bx - cx
@@ -435,129 +544,280 @@ fun RasterizePbrDirLoopNoGc(
 	let e1Dy = cx - ax
 	let e2Dx = by - ay
 	let e2Dy = ax - bx
+	let invE0Dx = if e0Dx != 0.0f32 {
+		1.0f32 / e0Dx
+	} else {
+		0.0f32
+	}
+	let invE1Dx = if e1Dx != 0.0f32 {
+		1.0f32 / e1Dx
+	} else {
+		0.0f32
+	}
+	let invE2Dx = if e2Dx != 0.0f32 {
+		1.0f32 / e2Dx
+	} else {
+		0.0f32
+	}
+
+	let e1i = e1Dx * invArea
+	let e2i = e2Dx * invArea
 	let dzDx = (e0Dx * az + e1Dx * bz + e2Dx * cz) * invArea
 	let dzDy = (e0Dy * az + e1Dy * bz + e2Dy * cz) * invArea
+	let dInvWDx = e1i * dInvWba + e2i * dInvWca
+	let dWxDx = e1i * dWxBa + e2i * dWxCa
+	let dWyDx = e1i * dWyBa + e2i * dWyCa
+	let dWzDx = e1i * dWzBa + e2i * dWzCa
+	let dNxDx = e1i * dNxBa + e2i * dNxCa
+	let dNyDx = e1i * dNyBa + e2i * dNyCa
+	let dNzDx = e1i * dNzBa + e2i * dNzCa
+	let dUDx = e1i * dUBa + e2i * dUCa
+	let dVDx = e1i * dVBa + e2i * dVCa
+	let dLsxDx = e1i * dLsxBa + e2i * dLsxCa
+	let dLsyDx = e1i * dLsyBa + e2i * dLsyCa
+	let dLszDx = e1i * dLszBa + e2i * dLszCa
+
+	let v0123 = simd.F32x4.New(0.0f32, 1.0f32, 2.0f32, 3.0f32)
+	let vOne = simd.F32x4.Splat(1.0f32)
+	let vEps = simd.F32x4.Splat(1e-12f32)
+	let vDz4 = simd.F32x4.Splat(dzDx * 4.0f32)
+	let vDInvW4 = simd.F32x4.Splat(dInvWDx * 4.0f32)
+	let vDWx4 = simd.F32x4.Splat(dWxDx * 4.0f32)
+	let vDWy4 = simd.F32x4.Splat(dWyDx * 4.0f32)
+	let vDWz4 = simd.F32x4.Splat(dWzDx * 4.0f32)
+	let vDNx4 = simd.F32x4.Splat(dNxDx * 4.0f32)
+	let vDNy4 = simd.F32x4.Splat(dNyDx * 4.0f32)
+	let vDNz4 = simd.F32x4.Splat(dNzDx * 4.0f32)
+	let vDU4 = simd.F32x4.Splat(dUDx * 4.0f32)
+	let vDV4 = simd.F32x4.Splat(dVDx * 4.0f32)
+	let vDLsx4 = simd.F32x4.Splat(dLsxDx * 4.0f32)
+	let vDLsy4 = simd.F32x4.Splat(dLsyDx * 4.0f32)
+	let vDLsz4 = simd.F32x4.Splat(dLszDx * 4.0f32)
+
 	let pxStart = minXi as F32 + 0.5f32
 	let pyStart = minYi as F32 + 0.5f32
 	var rowE0 = EdgeFn(bx, by, cx, cy, pxStart, pyStart)
 	var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, pyStart)
 	var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, pyStart)
 	var rowZ = (rowE0 * az + rowE1 * bz + rowE2 * cz) * invArea
+	let spanW = maxXi - minXi
 	var pxShaded: I64 = 0
 	var y = minYi
 	for y <= maxYi {
-		var w0 = rowE0
-		var w1 = rowE1
-		var w2 = rowE2
-		var z = rowZ
-		let rowOff = y * w
-		let dstRow = y * stride
-		var entered = false
-		var x = minXi
-		for x <= maxXi {
-			let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
-			let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
-			let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
-			if in0 && in1 && in2 {
-				entered = true
-				let dIdx = rowOff + x
-				// SAFETY: x in [0, w), y in [0, h), dPtr pinned for w * h elems.
-				if z >= 0.0f32 && z <= 1.0f32 && z < unsafe { dPtr[dIdx] } {
-					let l1 = w1 * invArea
-					let l2 = w2 * invArea
-					let invWp = invWa + l1 * dInvWba + l2 * dInvWca
-					if invWp > 1e-12f32 {
-						let wp = 1.0f32 / invWp
-						let wx = (awx + l1 * dWxBa + l2 * dWxCa) * wp
-						let wy = (awy + l1 * dWyBa + l2 * dWyCa) * wp
-						let wz = (awz + l1 * dWzBa + l2 * dWzCa) * wp
-						let nx = (anx + l1 * dNxBa + l2 * dNxCa) * wp
-						let ny = (any + l1 * dNyBa + l2 * dNyCa) * wp
-						let nz = (anz + l1 * dNzBa + l2 * dNzCa) * wp
-						let lsx = if needSh {
-							(alsx + l1 * dLsxBa + l2 * dLsxCa) * wp
-						} else {
-							-1.0f32
-						}
-						let lsy = if needSh {
-							(alsy + l1 * dLsyBa + l2 * dLsyCa) * wp
-						} else {
-							-1.0f32
-						}
-						let lsz = if needSh {
-							(alsz + l1 * dLszBa + l2 * dLszCa) * wp
-						} else {
-							0.0f32
-						}
-						var br = mBr
-						var bg = mBg
-						var bb = mBb
-						var ba = mBa
-						if needUv {
-							let uu = (au + l1 * dUBa + l2 * dUCa) * wp
-							let vv = (av + l1 * dVBa + l2 * dVCa) * wp
-							let tx = SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, tRep, tBil, uu, vv)
-							br *= tx.0
-							bg *= tx.1
-							bb *= tx.2
-							ba *= tx.3
-						}
-						let shaded = ShadePbrSingleDir(
-							br,
-							bg,
-							bb,
-							ba,
-							mMet,
-							mKd,
-							mKs,
-							mOmk,
-							mA2,
-							mA2m1,
-							mAmbF,
-							ambR,
-							ambG,
-							ambB,
-							d0Lx,
-							d0Ly,
-							d0Lz,
-							d0R,
-							d0G,
-							d0B,
-							camX,
-							camY,
-							camZ,
-							wx,
-							wy,
-							wz,
-							nx,
-							ny,
-							nz,
-							lsx,
-							lsy,
-							lsz,
-							needSh,
-							sPtr,
-							sSize,
-							sSizeF,
-							sBias,
-							sPcf,
-						)
-						// SAFETY: x in [0, w), y in [0, h), bPtr valid for h * stride elems.
-						unsafe {
-							bPtr[dstRow + x] = shaded
-							dPtr[dIdx] = z
-						}
-						pxShaded += 1
-					}
-				}
-			} else if entered {
-				break
+		let span = ComputeSpanRow(
+			rowE0,
+			rowE1,
+			rowE2,
+			e0Dx,
+			e1Dx,
+			e2Dx,
+			invE0Dx,
+			invE1Dx,
+			invE2Dx,
+			tl0,
+			tl1,
+			tl2,
+			spanW,
+		)
+		if span.0 <= span.1 {
+			let lo = span.0
+			let xStart = minXi + lo
+			let xEnd = minXi + span.1
+			let rowOff = y * w
+			let dstRow = y * stride
+			let lof = lo as F32
+			let l1 = (rowE1 + lof * e1Dx) * invArea
+			let l2 = (rowE2 + lof * e2Dx) * invArea
+			var z = rowZ + lof * dzDx
+			var invW = invWa + l1 * dInvWba + l2 * dInvWca
+			var wxW = awx + l1 * dWxBa + l2 * dWxCa
+			var wyW = awy + l1 * dWyBa + l2 * dWyCa
+			var wzW = awz + l1 * dWzBa + l2 * dWzCa
+			var nxW = anx + l1 * dNxBa + l2 * dNxCa
+			var nyW = any + l1 * dNyBa + l2 * dNyCa
+			var nzW = anz + l1 * dNzBa + l2 * dNzCa
+			var uW = if needUv {
+				au + l1 * dUBa + l2 * dUCa
+			} else {
+				0.0f32
 			}
-			w0 += e0Dx
-			w1 += e1Dx
-			w2 += e2Dx
-			z += dzDx
-			x += 1
+			var vW = if needUv {
+				av + l1 * dVBa + l2 * dVCa
+			} else {
+				0.0f32
+			}
+			var lsxW = if needSh {
+				alsx + l1 * dLsxBa + l2 * dLsxCa
+			} else {
+				0.0f32
+			}
+			var lsyW = if needSh {
+				alsy + l1 * dLsyBa + l2 * dLsyCa
+			} else {
+				0.0f32
+			}
+			var lszW = if needSh {
+				alsz + l1 * dLszBa + l2 * dLszCa
+			} else {
+				0.0f32
+			}
+
+			var x = xStart
+			if x + 4 <= xEnd + 1 {
+				var vz = simd.F32x4.Splat(dzDx).Fma(v0123, simd.F32x4.Splat(z))
+				var vInvW = simd.F32x4.Splat(dInvWDx).Fma(v0123, simd.F32x4.Splat(invW))
+				var vWxW = simd.F32x4.Splat(dWxDx).Fma(v0123, simd.F32x4.Splat(wxW))
+				var vWyW = simd.F32x4.Splat(dWyDx).Fma(v0123, simd.F32x4.Splat(wyW))
+				var vWzW = simd.F32x4.Splat(dWzDx).Fma(v0123, simd.F32x4.Splat(wzW))
+				var vNxW = simd.F32x4.Splat(dNxDx).Fma(v0123, simd.F32x4.Splat(nxW))
+				var vNyW = simd.F32x4.Splat(dNyDx).Fma(v0123, simd.F32x4.Splat(nyW))
+				var vNzW = simd.F32x4.Splat(dNzDx).Fma(v0123, simd.F32x4.Splat(nzW))
+				var vUW = simd.F32x4.Splat(dUDx).Fma(v0123, simd.F32x4.Splat(uW))
+				var vVW = simd.F32x4.Splat(dVDx).Fma(v0123, simd.F32x4.Splat(vW))
+				var vLsxW = simd.F32x4.Splat(dLsxDx).Fma(v0123, simd.F32x4.Splat(lsxW))
+				var vLsyW = simd.F32x4.Splat(dLsyDx).Fma(v0123, simd.F32x4.Splat(lsyW))
+				var vLszW = simd.F32x4.Splat(dLszDx).Fma(v0123, simd.F32x4.Splat(lszW))
+				let limit4 = xEnd - 2
+				for x < limit4 {
+					// SAFETY: x..x+3 in [0, w), y in [0, h); dPtr pinned for w * h elems.
+					let oldZ = unsafe { simd.F32x4.Load(dPtr + rowOff + x) }
+					var mask: I64 = 0
+					if vz.x0 >= 0.0f32 && vz.x0 <= 1.0f32 && vz.x0 < oldZ.x0 && vInvW.x0 > 1e-12f32 {
+						mask |= 1
+					}
+					if vz.x1 >= 0.0f32 && vz.x1 <= 1.0f32 && vz.x1 < oldZ.x1 && vInvW.x1 > 1e-12f32 {
+						mask |= 2
+					}
+					if vz.x2 >= 0.0f32 && vz.x2 <= 1.0f32 && vz.x2 < oldZ.x2 && vInvW.x2 > 1e-12f32 {
+						mask |= 4
+					}
+					if vz.x3 >= 0.0f32 && vz.x3 <= 1.0f32 && vz.x3 < oldZ.x3 && vInvW.x3 > 1e-12f32 {
+						mask |= 8
+					}
+					if mask != 0 {
+						let vWp = vOne.Div(vEps.Max(vInvW))
+						pxShaded += ShadePbrDirQuad(
+							cPtr,
+							texPtr,
+							sPtr,
+							bPtr,
+							dPtr,
+							dstRow + x,
+							rowOff + x,
+							flags,
+							texWH,
+							mask,
+							vz,
+							vWxW.Mul(vWp),
+							vWyW.Mul(vWp),
+							vWzW.Mul(vWp),
+							vNxW.Mul(vWp),
+							vNyW.Mul(vWp),
+							vNzW.Mul(vWp),
+							if needUv {
+								vUW.Mul(vWp)
+							} else {
+								simd.F32x4.Zero()
+							},
+							if needUv {
+								vVW.Mul(vWp)
+							} else {
+								simd.F32x4.Zero()
+							},
+							if needSh {
+								vLsxW.Mul(vWp)
+							} else {
+								simd.F32x4.Splat(-1.0f32)
+							},
+							if needSh {
+								vLsyW.Mul(vWp)
+							} else {
+								simd.F32x4.Splat(-1.0f32)
+							},
+							if needSh {
+								vLszW.Mul(vWp)
+							} else {
+								simd.F32x4.Zero()
+							},
+						)
+					}
+					vz = vz.Add(vDz4)
+					vInvW = vInvW.Add(vDInvW4)
+					vWxW = vWxW.Add(vDWx4)
+					vWyW = vWyW.Add(vDWy4)
+					vWzW = vWzW.Add(vDWz4)
+					vNxW = vNxW.Add(vDNx4)
+					vNyW = vNyW.Add(vDNy4)
+					vNzW = vNzW.Add(vDNz4)
+					if needUv {
+						vUW = vUW.Add(vDU4)
+						vVW = vVW.Add(vDV4)
+					}
+					if needSh {
+						vLsxW = vLsxW.Add(vDLsx4)
+						vLsyW = vLsyW.Add(vDLsy4)
+						vLszW = vLszW.Add(vDLsz4)
+					}
+					x += 4
+				}
+				z = vz.x0
+				invW = vInvW.x0
+				wxW = vWxW.x0
+				wyW = vWyW.x0
+				wzW = vWzW.x0
+				nxW = vNxW.x0
+				nyW = vNyW.x0
+				nzW = vNzW.x0
+				uW = vUW.x0
+				vW = vVW.x0
+				lsxW = vLsxW.x0
+				lsyW = vLsyW.x0
+				lszW = vLszW.x0
+			}
+			for x <= xEnd {
+				let dIdx = rowOff + x
+				// SAFETY: x in [0, w), y in [0, h); dPtr/bPtr pinned for w*h / h*stride elems.
+				if z >= 0.0f32 && z <= 1.0f32 && z < unsafe { dPtr[dIdx] } && invW > 1e-12f32 {
+					let wp = 1.0f32 / invW
+					let shaded = ShadePbrHfRaw(
+						cPtr,
+						texPtr,
+						sPtr,
+						flags,
+						texWH,
+						wxW * wp,
+						wyW * wp,
+						wzW * wp,
+						nxW * wp,
+						nyW * wp,
+						nzW * wp,
+						if needUv { uW * wp } else { 0.0f32 },
+						if needUv { vW * wp } else { 0.0f32 },
+						if needSh { lsxW * wp } else { -1.0f32 },
+						if needSh { lsyW * wp } else { -1.0f32 },
+						if needSh { lszW * wp } else { 0.0f32 },
+					)
+					unsafe {
+						bPtr[dstRow + x] = shaded
+						dPtr[dIdx] = z
+					}
+					pxShaded += 1
+				}
+				z += dzDx
+				invW += dInvWDx
+				wxW += dWxDx
+				wyW += dWyDx
+				wzW += dWzDx
+				nxW += dNxDx
+				nyW += dNyDx
+				nzW += dNzDx
+				uW += dUDx
+				vW += dVDx
+				lsxW += dLsxDx
+				lsyW += dLsyDx
+				lszW += dLszDx
+				x += 1
+			}
 		}
 		rowE0 += e0Dy
 		rowE1 += e1Dy

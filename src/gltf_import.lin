@@ -1,13 +1,14 @@
 //! glTF 2.0 scene importer (`FromGltfScene`) and CPU Linear Blend Skinning (`ApplySkinningInto`).
 
 import core.math
+import core.simd
 import gltf
 import image
 import vecmath
 
 @NoGC
 fun IsFiniteF32G(x: F32) -> Bool {
-	math.IsFinite(x as F64)
+	x - x == 0.0f32
 }
 
 fun Mat4FromGltfF32(m: List[F32]) -> vecmath.Mat4 {
@@ -373,121 +374,234 @@ pub fun ApplySkinningInto(
 		return .Err(Render3dError.New(.SkinningError, "skinning: jointMatrices length must be a positive multiple of 16"))
 	}
 	let jointCount = jointMatrices.Len() / 16
-
-	// Pre-validate all joint indices and finite weights/positions
-	var vi: I64 = 0
-	for vi < vCount {
-		let vb = vi * 3
-		let jb = vi * 4
-		if !IsFiniteF32G(srcPositions[vb]) || !IsFiniteF32G(srcPositions[vb + 1]) ||
-				!IsFiniteF32G(srcPositions[vb + 2]) {
-			return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source position"))
-		}
-		if hasNormals &&
-				(!IsFiniteF32G(srcNormals[vb]) || !IsFiniteF32G(srcNormals[vb + 1]) || !IsFiniteF32G(srcNormals[vb + 2])) {
-			return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source normal"))
-		}
-		var k: I64 = 0
-		for k < 4 {
-			let jIdx = joints[jb + k] as I64
-			let w = weights[jb + k]
-			if !IsFiniteF32G(w) {
-				return .Err(Render3dError.New(.SkinningError, "skinning: non-finite weight"))
-			}
-			if jIdx >= jointCount {
-				return .Err(Render3dError.New(.SkinningError, "skinning: joint index out of bounds"))
-			}
-			k += 1
-		}
-		vi += 1
+	if vCount == 0 {
+		return .Ok(.())
 	}
 
-	vi = 0
-	for vi < vCount {
-		let vb = vi * 3
-		let jb = vi * 4
-		let px = srcPositions[vb]
-		let py = srcPositions[vb + 1]
-		let pz = srcPositions[vb + 2]
-		let w0 = weights[jb]
-		let w1 = weights[jb + 1]
-		let w2 = weights[jb + 2]
-		let w3 = weights[jb + 3]
-		let wSum = w0 + w1 + w2 + w3
-		if wSum <= 1e-6f32 && wSum >= -1e-6f32 {
-			dstPositions.Set(vb, px)
-			dstPositions.Set(vb + 1, py)
-			dstPositions.Set(vb + 2, pz)
-			if hasNormals {
-				dstNormals.Set(vb, srcNormals[vb])
-				dstNormals.Set(vb + 1, srcNormals[vb + 1])
-				dstNormals.Set(vb + 2, srcNormals[vb + 2])
+	// Pre-validate all joint indices and finite weights/positions via pinned raw pointers.
+	fixed (srcPositions, joints, weights) {
+		// SAFETY: slices are pinned and verified for lengths vCount*3 / vCount*4 above.
+		unsafe {
+			let sp = srcPositions.AsPtr()
+			let jp = joints.AsPtr()
+			let wp = weights.AsPtr()
+			var vi: I64 = 0
+			for vi < vCount {
+				let vb = vi * 3
+				let jb = vi * 4
+				if !IsFiniteF32G(sp[vb]) || !IsFiniteF32G(sp[vb + 1]) || !IsFiniteF32G(sp[vb + 2]) {
+					return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source position"))
+				}
+				if !IsFiniteF32G(wp[jb]) || !IsFiniteF32G(wp[jb + 1]) ||
+						!IsFiniteF32G(wp[jb + 2]) || !IsFiniteF32G(wp[jb + 3]) {
+					return .Err(Render3dError.New(.SkinningError, "skinning: non-finite weight"))
+				}
+				if jp[jb] as I64 >= jointCount || jp[jb + 1] as I64 >= jointCount ||
+						jp[jb + 2] as I64 >= jointCount || jp[jb + 3] as I64 >= jointCount {
+					return .Err(Render3dError.New(.SkinningError, "skinning: joint index out of bounds"))
+				}
+				vi += 1
 			}
-			vi += 1
-			continue
 		}
-		let invSum = 1.0f32 / wSum
-		let ws: Array[F32, 4] = [w0 * invSum, w1 * invSum, w2 * invSum, w3 * invSum]
-		var ox: F32 = 0.0f32
-		var oy: F32 = 0.0f32
-		var oz: F32 = 0.0f32
-		var nxOut: F32 = 0.0f32
-		var nyOut: F32 = 0.0f32
-		var nzOut: F32 = 0.0f32
-		let snx = if hasNormals { srcNormals[vb] } else { 0.0f32 }
-		let sny = if hasNormals {
-			srcNormals[vb + 1]
-		} else {
-			0.0f32
-		}
-		let snz = if hasNormals {
-			srcNormals[vb + 2]
-		} else {
-			0.0f32
-		}
-
-		var k: I64 = 0
-		for k < 4 {
-			let wk = ws[k]
-			if wk != 0.0f32 {
-				let mb = joints[jb + k] as I64 * 16
-				let tx = jointMatrices[mb] * px + jointMatrices[mb + 4] * py +
-					jointMatrices[mb + 8] * pz + jointMatrices[mb + 12]
-				let ty = jointMatrices[mb + 1] * px + jointMatrices[mb + 5] * py +
-					jointMatrices[mb + 9] * pz + jointMatrices[mb + 13]
-				let tz = jointMatrices[mb + 2] * px + jointMatrices[mb + 6] * py +
-					jointMatrices[mb + 10] * pz + jointMatrices[mb + 14]
-				ox += wk * tx
-				oy += wk * ty
-				oz += wk * tz
-				if hasNormals {
-					let tnx = jointMatrices[mb] * snx + jointMatrices[mb + 4] * sny + jointMatrices[mb + 8] * snz
-					let tny = jointMatrices[mb + 1] * snx + jointMatrices[mb + 5] * sny + jointMatrices[mb + 9] * snz
-					let tnz = jointMatrices[mb + 2] * snx + jointMatrices[mb + 6] * sny + jointMatrices[mb + 10] * snz
-					nxOut += wk * tnx
-					nyOut += wk * tny
-					nzOut += wk * tnz
+	}
+	if hasNormals {
+		fixed (srcNormals) {
+			// SAFETY: srcNormals is pinned and verified to have length vCount * 3.
+			unsafe {
+				let sn = srcNormals.AsPtr()
+				let nLen = vCount * 3
+				var ni: I64 = 0
+				for ni < nLen {
+					if !IsFiniteF32G(sn[ni]) {
+						return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source normal"))
+					}
+					ni += 1
 				}
 			}
-			k += 1
 		}
-		dstPositions.Set(vb, ox)
-		dstPositions.Set(vb + 1, oy)
-		dstPositions.Set(vb + 2, oz)
-		if hasNormals {
-			let nLenSq = (nxOut * nxOut + nyOut * nyOut + nzOut * nzOut) as F64
-			if nLenSq > 1e-12 {
-				let invN = (1.0 / math.Sqrt(nLenSq)) as F32
-				dstNormals.Set(vb, nxOut * invN)
-				dstNormals.Set(vb + 1, nyOut * invN)
-				dstNormals.Set(vb + 2, nzOut * invN)
-			} else {
-				dstNormals.Set(vb, snx)
-				dstNormals.Set(vb + 1, sny)
-				dstNormals.Set(vb + 2, snz)
+		fixed (srcPositions, srcNormals, joints, weights, jointMatrices, dstPositions, dstNormals) {
+			// SAFETY: all 7 buffers are pinned and pre-validated for bounds above.
+			unsafe {
+				let sp = srcPositions.AsPtr()
+				let sn = srcNormals.AsPtr()
+				let jp = joints.AsPtr()
+				let wp = weights.AsPtr()
+				let jm = jointMatrices.AsPtr()
+				let dp = dstPositions.AsPtr()
+				let dn = dstNormals.AsPtr()
+				var vi: I64 = 0
+				for vi < vCount {
+					let vb = vi * 3
+					let jb = vi * 4
+					let px = sp[vb]
+					let py = sp[vb + 1]
+					let pz = sp[vb + 2]
+					let snx = sn[vb]
+					let sny = sn[vb + 1]
+					let snz = sn[vb + 2]
+					let w0 = wp[jb]
+					let w1 = wp[jb + 1]
+					let w2 = wp[jb + 2]
+					let w3 = wp[jb + 3]
+					let wSum = w0 + w1 + w2 + w3
+					if wSum <= 1e-6f32 && wSum >= -1e-6f32 {
+						dp[vb] = px
+						dp[vb + 1] = py
+						dp[vb + 2] = pz
+						dn[vb] = snx
+						dn[vb + 1] = sny
+						dn[vb + 2] = snz
+						vi += 1
+						continue
+					}
+					let invSum = 1.0f32 / wSum
+					let vpx = simd.F32x4.Splat(px)
+					let vpy = simd.F32x4.Splat(py)
+					let vpz = simd.F32x4.Splat(pz)
+					let vnx = simd.F32x4.Splat(snx)
+					let vny = simd.F32x4.Splat(sny)
+					let vnz = simd.F32x4.Splat(snz)
+					var accP = simd.F32x4.Zero()
+					var accN = simd.F32x4.Zero()
+
+					if w0 != 0.0f32 {
+						let mb = jp[jb] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						let vw = simd.F32x4.Splat(w0 * invSum)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
+						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
+					}
+					if w1 != 0.0f32 {
+						let mb = jp[jb + 1] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						let vw = simd.F32x4.Splat(w1 * invSum)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
+						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
+					}
+					if w2 != 0.0f32 {
+						let mb = jp[jb + 2] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						let vw = simd.F32x4.Splat(w2 * invSum)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
+						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
+					}
+					if w3 != 0.0f32 {
+						let mb = jp[jb + 3] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						let vw = simd.F32x4.Splat(w3 * invSum)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
+						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
+					}
+					dp[vb] = accP.x0
+					dp[vb + 1] = accP.x1
+					dp[vb + 2] = accP.x2
+					let nxOut = accN.x0
+					let nyOut = accN.x1
+					let nzOut = accN.x2
+					let nLenSq = nxOut * nxOut + nyOut * nyOut + nzOut * nzOut
+					if nLenSq > 1e-12f32 {
+						let invN = FastInvSqrtF32(nLenSq)
+						dn[vb] = nxOut * invN
+						dn[vb + 1] = nyOut * invN
+						dn[vb + 2] = nzOut * invN
+					} else {
+						dn[vb] = snx
+						dn[vb + 1] = sny
+						dn[vb + 2] = snz
+					}
+					vi += 1
+				}
 			}
 		}
-		vi += 1
+	} else {
+		fixed (srcPositions, joints, weights, jointMatrices, dstPositions) {
+			// SAFETY: all 5 buffers are pinned and pre-validated for bounds above.
+			unsafe {
+				let sp = srcPositions.AsPtr()
+				let jp = joints.AsPtr()
+				let wp = weights.AsPtr()
+				let jm = jointMatrices.AsPtr()
+				let dp = dstPositions.AsPtr()
+				var vi: I64 = 0
+				for vi < vCount {
+					let vb = vi * 3
+					let jb = vi * 4
+					let px = sp[vb]
+					let py = sp[vb + 1]
+					let pz = sp[vb + 2]
+					let w0 = wp[jb]
+					let w1 = wp[jb + 1]
+					let w2 = wp[jb + 2]
+					let w3 = wp[jb + 3]
+					let wSum = w0 + w1 + w2 + w3
+					if wSum <= 1e-6f32 && wSum >= -1e-6f32 {
+						dp[vb] = px
+						dp[vb + 1] = py
+						dp[vb + 2] = pz
+						vi += 1
+						continue
+					}
+					let invSum = 1.0f32 / wSum
+					let vpx = simd.F32x4.Splat(px)
+					let vpy = simd.F32x4.Splat(py)
+					let vpz = simd.F32x4.Splat(pz)
+					var accP = simd.F32x4.Zero()
+
+					if w0 != 0.0f32 {
+						let mb = jp[jb] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
+							.Fma(simd.F32x4.Splat(w0 * invSum), accP)
+					}
+					if w1 != 0.0f32 {
+						let mb = jp[jb + 1] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
+							.Fma(simd.F32x4.Splat(w1 * invSum), accP)
+					}
+					if w2 != 0.0f32 {
+						let mb = jp[jb + 2] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
+							.Fma(simd.F32x4.Splat(w2 * invSum), accP)
+					}
+					if w3 != 0.0f32 {
+						let mb = jp[jb + 3] as I64 * 16
+						let c0 = simd.F32x4.Load(jm + mb)
+						let c1 = simd.F32x4.Load(jm + mb + 4)
+						let c2 = simd.F32x4.Load(jm + mb + 8)
+						let c3 = simd.F32x4.Load(jm + mb + 12)
+						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
+							.Fma(simd.F32x4.Splat(w3 * invSum), accP)
+					}
+					dp[vb] = accP.x0
+					dp[vb + 1] = accP.x1
+					dp[vb + 2] = accP.x2
+					vi += 1
+				}
+			}
+		}
 	}
 	.Ok(.())
 }

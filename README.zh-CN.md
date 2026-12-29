@@ -10,10 +10,10 @@
 
 ```toml
 [dependencies]
-"lin-community/render3d" = "0.1.3"
+"lin-community/render3d" = "0.1.4"
 ```
 
-要求 Lin `>=0.22.0`。
+要求 Lin `>=0.22.0-rc.1`。
 
 ## 全局数学与色彩约定
 
@@ -82,28 +82,26 @@ lin test --no-cache -v .
 lin test --no-cache --race -v .
 ```
 
-## Performance Baselines（性能基准：`0.1.0` → `0.1.2`）
+## Performance Baselines（性能基准：`0.1.3` → `0.1.4`）
 
-历史基线，实测环境：`lin bench 0.21.3` | `aarch64-macos`（`--samples 5 --warmup 50ms --time 200ms`），早于 `0.1.3` 栈分配 BVH 射线遍历优化。注：本次 `0.1.2` 基准在后台高负载下执行（`load avg 8.89–12.88`），括号内附 `0.1.1` 低负载参考值。
+在 Apple Silicon (`aarch64-macos`) 上使用官方 `Lin 0.22.0-rc.1`（`--opt speed --samples 5 --time 300ms`）单队列串行实测，对比 `0.1.3`（Before）与 `0.1.4`（After）：
 
-| 基准项 | 优化前 (`0.1.0`) | `0.1.2`（load `8.89–12.88`） | 较 `0.1.0` 加速比 | 波动 | 分配 / 次 (`0.1.2`) | 说明 |
+| 基准项 | `0.1.3` 中位数 | `0.1.4` 中位数 | 加速比 | 波动 | 分配 / 次 | 说明 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `2.3 ms` | **`3.57x`** | `±3.7%` | `7 B / 0` | 双线性纹理 Blinn-Phong 立方体，320x180（`0.1.1` 低负载 `2.0 ms`） |
-| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `6.0 ms` | **`4.13x`** | `±5.4%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 256x256 阴影贴图（`0.1.1` 低负载 `4.4 ms`） |
-| `BenchSoftRenderSphereShadow640x360` | `99.8 ms`（`0.1.1` 初版） | `21.7 ms` | **`4.60x`** | `±3.3%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 512x512 阴影贴图，3x3 PCF（`0.1.1` 低负载 `17.4 ms`） |
-| `BenchSoftRenderSceneMultiLightFog640x360` | `82.8 ms`（拆分前） | `76.0 ms` | **`1.09x`** | `±7.4%` | `0 B / 0` | 1 方向光 + 2 点光 + 1 半球光 + 线性雾 + 512x512 PCF 阴影（归一化约 `60.9 ms`） |
-| `BenchBvhRaycast1000Rays` | `1.8 ms` | `2.1 ms` | `0.86x` | `±3.3%` | `296.3 KB / 1996` | 2k 三角形球体 BVH 上 1,000 条射线 |
-| `BenchApplySkinning1000Verts` | `87.3 µs` | `128.1 µs` | `0.68x` | `±3.6%` | `0 B / 0` | 64 关节骨骼 1,000 顶点稳态蒙皮（低负载 `86.5 µs`） |
-| `BenchTransformVerticesSimd4096` | `21.1 µs` | `31.0 µs` | `0.68x` | `±2.0%` | `0 B / 0` | 4,096 顶点 SoA 裁剪空间变换（低负载 `23.0 µs`） |
+| `BenchTransformVerticesSimd4096` | `16.3 µs` | **`1.9 µs`** | **`8.58×`** | `±0.1%` | `0 B / 0` | 4,096 顶点 SoA 裁剪空间变换（`2.16B verts/s`，2× 展开固定指针 `F32x4.Load`/`Store`；`clang -O3` C 参考：`0.47 µs`） |
+| `BenchSoftRenderSphereShadow640x360` | `45.5 ms` | **`9.1 ms`** | **`5.00×`** | `±1.3%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 512×512 3×3 PCF 阴影（纯 Lin CPU 达 `110 FPS`） |
+| `BenchApplySkinning1000Verts` | `193.2 µs` | **`41.8 µs`** | **`4.62×`** | `±0.2%` | `0 B / 0` | 64 关节骨骼 1,000 顶点完整校验 + LBS 蒙皮（`F32x4` 列主序矩阵混合；无校验 `clang -O3` C 参考：`1.85 µs`） |
+| `BenchSoftRenderSceneMultiLightFog640x360` | `57.9 ms` | **`13.7 ms`** | **`4.23×`** | `±0.6%` | `0 B / 0` | 1 方向光 + 2 点光 + 1 半球光 + 线性雾 + 512×512 3×3 PCF 阴影（纯 Lin CPU 达 `73 FPS`） |
+| `BenchSoftRenderSphereShadow320x180` | `11.0 ms` | **`3.1 ms`** | **`3.55×`** | `±1.4%` | `0 B / 0` | PBR-Lite 球体 + 地面 + 256×256 阴影贴图（`323 FPS`） |
+| `BenchSoftRenderTexturedCube320x180` | `3.6 ms` | **`1.2 ms`** | **`3.00×`** | `±4.6%` | `0 B / 0` | 双线性纹理 Blinn-Phong 立方体，320×180（`833 FPS`，4 像素宽 `F32x4` 扫描线 + 4 通道 SIMD 双线性滤波） |
+| `BenchBvhRaycast1000Rays` | `232.9 µs` | **`188.3 µs`** | **`1.24×`** | `±2.3%` | `0 B / 0` | 2k 三角形球体 BVH 上 1,000 条射线（叶子连续三角形布局 + 从近到远 `@NoGC` 栈遍历） |
 
-`0.1.2` 在保留 `0.1.1` `fastMode 0/1/2` 扁平标量 `@NoGC` 快路径（`soft_raster_loops.lin` 字节不变）基础上，在 `0 allocs/op` 下消除真实多光源/半球光/雾效场景中的 `>64B` 值结构体 `LowerFieldExpr` 拷贝：
-- 堆常驻可复用 `prepMatRef: ^PreparedMaterial` 与 `frameLightsRef: ^PreparedFrameLights`，于 `SoftRenderer3d.New()` 一次性分配并按帧/按 Draw Call 原地更新（`soft_prep_ref.lin`, `soft_ctx.lin`）。
-- 可复用 `ctxF32: List[F32]`（`CF_COUNT = 63`）按 Draw Call 固定为 `*F32`（`soft_ctx_f32.lin`），供紧凑 16 参数 `@NoGC` `RawLoad` 着色核直接从 L1 读取常量，避免活跃浮点寄存器溢出（`soft_shade_hf_raw.lin`, `soft_shade_pt2_raw.lin`）。
-- 扩展特化 `@NoGC` 紧致扫描线模式：`fastMode 4/5` = `1 方向光 + 可选半球光 + 可选雾效`（`soft_raster_hf.lin`），`fastMode 6/7` = `1 方向光 + 1..2 点光 + 可选半球光 + 可选雾效`（`soft_raster_pt2.lin`）；点光源按连续 9 浮点步幅 `CF_P0PX + pi * 9` 循环，并将 `math.Exp` 隔离至冷路径 `EvalExpFogF32`。
-- `fastMode == 3` 通用回退路径（`soft_raster_general.lin`, `soft_shade_fast.lin`, `soft_shade_fast_api.lin`，经 `soft_raster_dispatch.lin` 分发）升级为 `@NoGC` `RasterizeGeneralLoopNoGc` + `ShadeGeneralFlat`，并通过 `fixed` 原始 `*F32`/`*Bool` 指针访问光源数组。
+`0.1.4` 将几何变换、骨骼蒙皮、BVH 射线拾取与软件光栅核心全面升级至 4 像素宽 `core.simd.F32x4`（x86_64 下同步支持 `F32x8` AVX2），全程 `0 B / 0 allocs/op`：
+- **精确 Top-Left 水平 Span 裁剪 + 4 像素宽 `F32x4` 扫描线着色器**（`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_pt2.lin`, `soft_raster_hf.lin`）：逐行代数求解精确 `[xStart, xEnd]` 跨度（零空像素扫描、与 Top-Left 填充规则逐像素一致），按 4 像素 `F32x4` 步进线性化透视属性，内置 4 像素 Early-Z 跳过、硬件 `F32x4.Sqrt()` 法线/视线/半程归一化、4 路二进制快速幂 Blinn 高光、4 路 Cook-Torrance PBR（GGX/Smith/Schlick）、4 路点光源/半球光/雾效、跨架构 NaN 安全截断（`lo.Max(hi.Min(v))`）以及 4 通道 `F32x4` 双线性纹理采样。
+- **4 路 SIMD 阴影贴图光栅化与深度缓冲清零**（`soft_shadow.lin`, `simd_dispatch_other.lin`, `simd_dispatch_x64.lin`）：`@NoGC` 精确 Span `F32x4.Min` 阴影深度写入、4× 展开固定指针 `ClearF32BufferSimd` 以及 2× 展开固定指针 `TransformVerticesSoaSimd`。
+- **SIMD 线性混合蒙皮**（`gltf_import.lin`）：固定原始指针 + 快速 IEEE-754 有限值预校验 + `F32x4` 列主序关节矩阵变换（复用 `c0..c2` 同步完成位置与法线混合）。
+- **叶子连续内存 + 从近到远 BVH 射线拾取**（`bvh.lin`, `bvh_geom.lin`）：构建期将三角形按叶子顺序连续重排，射线遍历使用 `@NoGC` 栈分配与从近到远子节点压栈策略。
 - `soft_opt_diff_test.lin` 与 `soft_opt_diff2_test.lin` 覆盖全部 `fastMode 1–7` 与 `3` 与参考 `ShadeFragment` 对拍通过（`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left 零裂缝, Early-Z 深度一致）。
-
-后续更新已将 `Bvh3d.Raycast` 改为栈分配遍历以消除逐射线堆分配；`SoftRenderer3d` 分带并行将作为 v0.2 优化方向。
 
 ## Known Limitations（已知限制）
 

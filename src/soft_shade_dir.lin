@@ -5,10 +5,16 @@
 @file:NoGC
 
 import core.math
+import core.simd
 
 @NoGC
-fun UnpackPixelF32(c: U32) -> struct(F32, F32, F32, F32) {
-	.(((c >> 24u32) & 0xFFu32) as F32, ((c >> 16u32) & 0xFFu32) as F32, ((c >> 8u32) & 0xFFu32) as F32, (c & 0xFFu32) as F32)
+fun UnpackPixelF32x4(c: U32) -> simd.F32x4 {
+	simd.F32x4.New(
+		((c >> 24u32) & 0xFFu32) as F32,
+		((c >> 16u32) & 0xFFu32) as F32,
+		((c >> 8u32) & 0xFFu32) as F32,
+		(c & 0xFFu32) as F32,
+	)
 }
 
 @NoGC
@@ -77,19 +83,16 @@ fun SampleTexFlat(
 	let row0 = y0 * tw
 	let row1 = y1 * tw
 	// SAFETY: x0, x1 in [0, tw), y0, y1 in [0, th); texPtr pinned for >= tw * th elems.
-	let c00 = UnpackPixelF32(unsafe { texPtr[row0 + x0] })
-	let c10 = UnpackPixelF32(unsafe { texPtr[row0 + x1] })
-	let c01 = UnpackPixelF32(unsafe { texPtr[row1 + x0] })
-	let c11 = UnpackPixelF32(unsafe { texPtr[row1 + x1] })
-	let r0 = c00.0 + (c10.0 - c00.0) * tx
-	let g0 = c00.1 + (c10.1 - c00.1) * tx
-	let b0 = c00.2 + (c10.2 - c00.2) * tx
-	let a0 = c00.3 + (c10.3 - c00.3) * tx
-	let r1 = c01.0 + (c11.0 - c01.0) * tx
-	let g1 = c01.1 + (c11.1 - c01.1) * tx
-	let b1 = c01.2 + (c11.2 - c01.2) * tx
-	let a1 = c01.3 + (c11.3 - c01.3) * tx
-	.((r0 + (r1 - r0) * ty) * INV_255_F32, (g0 + (g1 - g0) * ty) * INV_255_F32, (b0 + (b1 - b0) * ty) * INV_255_F32, (a0 + (a1 - a0) * ty) * INV_255_F32)
+	let c00 = UnpackPixelF32x4(unsafe { texPtr[row0 + x0] })
+	let c10 = UnpackPixelF32x4(unsafe { texPtr[row0 + x1] })
+	let c01 = UnpackPixelF32x4(unsafe { texPtr[row1 + x0] })
+	let c11 = UnpackPixelF32x4(unsafe { texPtr[row1 + x1] })
+	let vTx = simd.F32x4.Splat(tx)
+	let vTy = simd.F32x4.Splat(ty)
+	let r0 = c10.Sub(c00).Fma(vTx, c00)
+	let r1 = c11.Sub(c01).Fma(vTx, c01)
+	let res = r1.Sub(r0).Fma(vTy, r0).Mul(simd.F32x4.Splat(INV_255_F32))
+	.(res.x0, res.x1, res.x2, res.x3)
 }
 
 @NoGC

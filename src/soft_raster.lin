@@ -175,31 +175,87 @@ def SoftRenderer3d {
 		let m13 = model.m[13] as F32
 		let m23 = model.m[14] as F32
 
-		var i: I64 = 0
-		for i < vCount {
-			let b = i * 3
-			let px = mesh.positions[b]
-			let py = mesh.positions[b + 1]
-			let pz = mesh.positions[b + 2]
-			self.srcX.Set(i, px)
-			self.srcY.Set(i, py)
-			self.srcZ.Set(i, pz)
-			self.worldX.Set(i, m00 * px + m01 * py + m02 * pz + m03)
-			self.worldY.Set(i, m10 * px + m11 * py + m12 * pz + m13)
-			self.worldZ.Set(i, m20 * px + m21 * py + m22 * pz + m23)
-			if hasNormals {
-				let nx = mesh.normals[b]
-				let ny = mesh.normals[b + 1]
-				let nz = mesh.normals[b + 2]
-				self.normX.Set(i, n00 * nx + n01 * ny + n02 * nz)
-				self.normY.Set(i, n10 * nx + n11 * ny + n12 * nz)
-				self.normZ.Set(i, n20 * nx + n21 * ny + n22 * nz)
-			} else {
-				self.normX.Set(i, 0.0f32)
-				self.normY.Set(i, 1.0f32)
-				self.normZ.Set(i, 0.0f32)
+		let posList = mesh.positions
+		let sxList = self.srcX
+		let syList = self.srcY
+		let szList = self.srcZ
+		let wxList = self.worldX
+		let wyList = self.worldY
+		let wzList = self.worldZ
+		let nxList = self.normX
+		let nyList = self.normY
+		let nzList = self.normZ
+		if hasNormals {
+			let nrmList = mesh.normals
+			fixed (posList, nrmList, sxList, syList, szList, wxList, wyList, wzList, nxList, nyList, nzList) {
+				// SAFETY: posList/nrmList have vCount*3 elems; all SoA scratch lists resized to >= vCount.
+				unsafe {
+					let pp = posList.AsPtr()
+					let np = nrmList.AsPtr()
+					let sxp = sxList.AsPtr()
+					let syp = syList.AsPtr()
+					let szp = szList.AsPtr()
+					let wxp = wxList.AsPtr()
+					let wyp = wyList.AsPtr()
+					let wzp = wzList.AsPtr()
+					let nxp = nxList.AsPtr()
+					let nyp = nyList.AsPtr()
+					let nzp = nzList.AsPtr()
+					var i: I64 = 0
+					for i < vCount {
+						let b = i * 3
+						let px = pp[b]
+						let py = pp[b + 1]
+						let pz = pp[b + 2]
+						sxp[i] = px
+						syp[i] = py
+						szp[i] = pz
+						wxp[i] = m00 * px + m01 * py + m02 * pz + m03
+						wyp[i] = m10 * px + m11 * py + m12 * pz + m13
+						wzp[i] = m20 * px + m21 * py + m22 * pz + m23
+						let nx = np[b]
+						let ny = np[b + 1]
+						let nz = np[b + 2]
+						nxp[i] = n00 * nx + n01 * ny + n02 * nz
+						nyp[i] = n10 * nx + n11 * ny + n12 * nz
+						nzp[i] = n20 * nx + n21 * ny + n22 * nz
+						i += 1
+					}
+				}
 			}
-			i += 1
+		} else {
+			fixed (posList, sxList, syList, szList, wxList, wyList, wzList, nxList, nyList, nzList) {
+				// SAFETY: posList has vCount*3 elems; all SoA scratch lists resized to >= vCount.
+				unsafe {
+					let pp = posList.AsPtr()
+					let sxp = sxList.AsPtr()
+					let syp = syList.AsPtr()
+					let szp = szList.AsPtr()
+					let wxp = wxList.AsPtr()
+					let wyp = wyList.AsPtr()
+					let wzp = wzList.AsPtr()
+					let nxp = nxList.AsPtr()
+					let nyp = nyList.AsPtr()
+					let nzp = nzList.AsPtr()
+					var i: I64 = 0
+					for i < vCount {
+						let b = i * 3
+						let px = pp[b]
+						let py = pp[b + 1]
+						let pz = pp[b + 2]
+						sxp[i] = px
+						syp[i] = py
+						szp[i] = pz
+						wxp[i] = m00 * px + m01 * py + m02 * pz + m03
+						wyp[i] = m10 * px + m11 * py + m12 * pz + m13
+						wzp[i] = m20 * px + m21 * py + m22 * pz + m23
+						nxp[i] = 0.0f32
+						nyp[i] = 1.0f32
+						nzp[i] = 0.0f32
+						i += 1
+					}
+				}
+			}
 		}
 		TransformVerticesSoaSimd(
 			mvp,

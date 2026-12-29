@@ -10,10 +10,10 @@ Zero FFI, zero `@Extern` / `@Link` — compiles cleanly to Native (x86_64 / ARM6
 
 ```toml
 [dependencies]
-"lin-community/render3d" = "0.1.3"
+"lin-community/render3d" = "0.1.4"
 ```
 
-Requires Lin `>=0.22.0`.
+Requires Lin `>=0.22.0-rc.1`.
 
 ## Conventions
 
@@ -82,28 +82,26 @@ lin test --no-cache -v .
 lin test --no-cache --race -v .
 ```
 
-## Performance Baselines (`0.1.0` → `0.1.2`)
+## Performance Baselines (`0.1.3` → `0.1.4`)
 
-Historical baseline measured with `lin bench 0.21.3` on `aarch64-macos` (`--samples 5 --warmup 50ms --time 200ms`), prior to the `0.1.3` stack-allocated BVH raycast traversal optimization. Note: the `0.1.2` run executed under elevated background load (`load avg 8.89–12.88`); low-load `0.1.1` medians are noted for comparison.
+Measured serially on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-rc.1` (`--opt speed --samples 5 --time 300ms`), comparing `0.1.3` (Before) vs `0.1.4` (After):
 
-| Benchmark | Before (`0.1.0`) | `0.1.2` (load `8.89–12.88`) | Speedup vs `0.1.0` | Variance | Allocs / op (`0.1.2`) | Notes |
+| Benchmark | `0.1.3` Median | `0.1.4` Median | Speedup | Variance | Allocs / op | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `BenchSoftRenderTexturedCube320x180` | `8.2 ms` | `2.3 ms` | **`3.57x`** | `±3.7%` | `7 B / 0` | Textured Blinn-Phong cube, 320x180 (`2.0 ms` in `0.1.1` low-load) |
-| `BenchSoftRenderSphereShadow320x180` | `24.8 ms` | `6.0 ms` | **`4.13x`** | `±5.4%` | `0 B / 0` | PBR-Lite sphere + floor + 256x256 shadow map (`4.4 ms` in `0.1.1` low-load) |
-| `BenchSoftRenderSphereShadow640x360` | `99.8 ms` (`0.1.1` initial) | `21.7 ms` | **`4.60x`** | `±3.3%` | `0 B / 0` | PBR-Lite sphere + floor + 512x512 shadow map, 3x3 PCF (`17.4 ms` in `0.1.1` low-load) |
-| `BenchSoftRenderSceneMultiLightFog640x360` | `82.8 ms` (pre-compact split) | `76.0 ms` | **`1.09x`** | `±7.4%` | `0 B / 0` | 1 Dir + 2 Point + 1 Hemi + Linear Fog + 512x512 PCF shadow (`~60.9 ms` normalized) |
-| `BenchBvhRaycast1000Rays` | `1.8 ms` | `2.1 ms` | `0.86x` | `±3.3%` | `296.3 KB / 1996` | 1,000 mixed rays against 2k-tri sphere BVH |
-| `BenchApplySkinning1000Verts` | `87.3 µs` | `128.1 µs` | `0.68x` | `±3.6%` | `0 B / 0` | 64-joint LBS skinning over 1,000 vertices (`86.5 µs` low-load) |
-| `BenchTransformVerticesSimd4096` | `21.1 µs` | `31.0 µs` | `0.68x` | `±2.0%` | `0 B / 0` | 4,096 vertices SoA clip-space transform (`23.0 µs` low-load) |
+| `BenchTransformVerticesSimd4096` | `16.3 µs` | **`1.9 µs`** | **`8.58×`** | `±0.1%` | `0 B / 0` | 4,096 verts SoA clip-space transform (`2.16B verts/s`, 2× unrolled pinned `F32x4.Load`/`Store`; `clang -O3` C ref: `0.47 µs`) |
+| `BenchSoftRenderSphereShadow640x360` | `45.5 ms` | **`9.1 ms`** | **`5.00×`** | `±1.3%` | `0 B / 0` | PBR-Lite sphere + floor + 512×512 3×3 PCF shadow (`110 FPS` pure-Lin CPU) |
+| `BenchApplySkinning1000Verts` | `193.2 µs` | **`41.8 µs`** | **`4.62×`** | `±0.2%` | `0 B / 0` | 64-joint LBS skinning + full validation over 1,000 verts (`F32x4` column-major matrix blend; `clang -O3` C ref without validation: `1.85 µs`) |
+| `BenchSoftRenderSceneMultiLightFog640x360` | `57.9 ms` | **`13.7 ms`** | **`4.23×`** | `±0.6%` | `0 B / 0` | 1 Dir + 2 Point + 1 Hemi + Linear Fog + 512×512 3×3 PCF shadow (`73 FPS` pure-Lin CPU) |
+| `BenchSoftRenderSphereShadow320x180` | `11.0 ms` | **`3.1 ms`** | **`3.55×`** | `±1.4%` | `0 B / 0` | PBR-Lite sphere + floor + 256×256 shadow map (`323 FPS`) |
+| `BenchSoftRenderTexturedCube320x180` | `3.6 ms` | **`1.2 ms`** | **`3.00×`** | `±4.6%` | `0 B / 0` | Textured Blinn-Phong cube, 320×180 (`833 FPS`, 4-wide `F32x4` scanline + 4-channel SIMD bilinear) |
+| `BenchBvhRaycast1000Rays` | `232.9 µs` | **`188.3 µs`** | **`1.24×`** | `±2.3%` | `0 B / 0` | 1,000 rays against 2k-tri sphere BVH (leaf-contiguous triangles + front-to-back `@NoGC` stack traversal) |
 
-`0.1.2` builds on `0.1.1`'s `fastMode 0/1/2` flat-scalar `@NoGC` rasterizer (kept untouched in `soft_raster_loops.lin`) to eliminate `>64B` value-struct `LowerFieldExpr` memcpys in real-world multi-light / hemisphere / fog scenes at `0 allocs/op`:
-- Heap-resident `prepMatRef: ^PreparedMaterial` and `frameLightsRef: ^PreparedFrameLights` allocated once in `SoftRenderer3d.New()` and updated in-place per frame/draw (`soft_prep_ref.lin`, `soft_ctx.lin`).
-- Reusable `ctxF32: List[F32]` (`CF_COUNT = 63`) pinned once per draw call to `*F32` (`soft_ctx_f32.lin`) so compact 16-arg `@NoGC` `RawLoad` shaders read constants directly from L1 cache without live FP register spill (`soft_shade_hf_raw.lin`, `soft_shade_pt2_raw.lin`).
-- Extended specialized `@NoGC` scanline modes with tiny inner loops: `fastMode 4/5` = `1 Dir + optional Hemi + optional Fog` (`soft_raster_hf.lin`) and `fastMode 6/7` = `1 Dir + 1..2 Point + optional Hemi + optional Fog` (`soft_raster_pt2.lin`), looping over contiguous 9-float point-light entries (`CF_P0PX + pi * 9`) and isolating `math.Exp` inside cold helper `EvalExpFogF32`.
-- Converted `fastMode == 3` fallback (`soft_raster_general.lin`, `soft_shade_fast.lin`, `soft_shade_fast_api.lin`, dispatched via `soft_raster_dispatch.lin`) to `@NoGC` `RasterizeGeneralLoopNoGc` + `ShadeGeneralFlat` using `fixed`-pinned `*F32`/`*Bool` light-array pointers.
+`0.1.4` upgrades the hot geometry, skinning, BVH, and software rasterizer pipelines to 4-pixel-wide `core.simd.F32x4` (and `F32x8` AVX2 on x86_64) at `0 B / 0 allocs/op`:
+- **Exact Top-Left Horizontal Span Clipping + 4-wide `F32x4` Scanline Shaders** (`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_pt2.lin`, `soft_raster_hf.lin`): computes exact `[xStart, xEnd]` per scanline (zero empty pixels scanned, bit-exact Top-Left coverage), steps linearized perspective gradients across 4-pixel `F32x4` chunks with 4-wide Early-Z skip, hardware `F32x4.Sqrt()` normal/view/half normalization, 4-wide binary-exponentiation Blinn specular, 4-wide Cook-Torrance PBR GGX/Smith/Schlick, 4-wide point lights / hemisphere / fog, cross-arch NaN-safe clamps (`lo.Max(hi.Min(v))`), and 4-channel `F32x4` bilinear texture filtering.
+- **4-wide SIMD Shadow Map Rasterizer & Depth Clears** (`soft_shadow.lin`, `simd_dispatch_other.lin`, `simd_dispatch_x64.lin`): `@NoGC` exact-span `F32x4.Min` shadow depth writing, 4× unrolled pinned `ClearF32BufferSimd`, and 2× unrolled pinned `TransformVerticesSoaSimd`.
+- **SIMD Linear Blend Skinning** (`gltf_import.lin`): pinned raw pointers + fast IEEE-754 finiteness pre-validation + `F32x4` column-major joint matrix transform reusing `c0..c2` for position and normal blends.
+- **Leaf-Contiguous Front-to-Back BVH Raycast** (`bvh.lin`, `bvh_geom.lin`): reorders triangles contiguously at build time and runs `@NoGC` front-to-back child-ordered stack traversal with zero per-ray heap allocation.
 - Differential parity verified in `soft_opt_diff_test.lin` and `soft_opt_diff2_test.lin` across all modes `fastMode 1–7` & `3` vs reference `ShadeFragment` (`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left zero cracks, Early-Z depth match).
-
-Subsequent updates converted `Bvh3d.Raycast` to stack-allocated traversal to eliminate per-ray heap allocations. Future row-strip parallelism for `SoftRenderer3d` is a planned optimization for v0.2.
 
 ## Known Limitations
 

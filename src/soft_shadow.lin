@@ -1,6 +1,7 @@
 //! Directional shadow-map frustum setup and depth-only incremental scanline rasterizer for `SoftRenderer3d`.
 
 import core.math
+import core.simd
 import vecmath
 
 fun ValidateSoftConfig(config: SoftRenderConfig, limits: Render3dLimits) -> Unit ! Render3dError {
@@ -158,6 +159,7 @@ def SoftRenderer3d {
 		)
 	}
 
+	@NoGC
 	fun RasterizeDepthTriRaw(
 		self,
 		cx0: F32,
@@ -228,9 +230,28 @@ def SoftRenderer3d {
 		let e1Dy = cx - ax
 		let e2Dx = by - ay
 		let e2Dy = ax - bx
+		let invE0Dx = if e0Dx != 0.0f32 {
+			1.0f32 / e0Dx
+		} else {
+			0.0f32
+		}
+		let invE1Dx = if e1Dx != 0.0f32 {
+			1.0f32 / e1Dx
+		} else {
+			0.0f32
+		}
+		let invE2Dx = if e2Dx != 0.0f32 {
+			1.0f32 / e2Dx
+		} else {
+			0.0f32
+		}
 
 		let dzDx = (e0Dx * az + e1Dx * bz + e2Dx * cz) * invArea
 		let dzDy = (e0Dy * az + e1Dy * bz + e2Dy * cz) * invArea
+		let vDz4 = simd.F32x4.Splat(dzDx * 4.0f32)
+		let dz1 = dzDx
+		let dz2 = dzDx * 2.0f32
+		let dz3 = dzDx * 3.0f32
 
 		let pxStart = minX as F32 + 0.5f32
 		let pyStart = minY as F32 + 0.5f32
@@ -238,36 +259,115 @@ def SoftRenderer3d {
 		var rowE1 = EdgeFn(cx, cy, ax, ay, pxStart, pyStart)
 		var rowE2 = EdgeFn(ax, ay, bx, by, pxStart, pyStart)
 		var rowZ = (rowE0 * az + rowE1 * bz + rowE2 * cz) * invArea
+		let spanW = maxX - minX
 
 		var y = minY
 		for y <= maxY {
-			var w0 = rowE0
-			var w1 = rowE1
-			var w2 = rowE2
-			var z = rowZ
-			let rowOff = y * sSize
-			var entered = false
-			var x = minX
-			for x <= maxX {
-				if w0 >= 0.0f32 && w1 >= 0.0f32 && w2 >= 0.0f32 {
-					entered = true
-					if z >= 0.0f32 && z <= 1.0f32 {
-						let idx = rowOff + x
-						// SAFETY: x in [0, sSize), y in [0, sSize), so idx in [0, sSize * sSize).
-						unsafe {
+			var lo: I64 = 0
+			var hi = spanW
+			if e0Dx > 0.0f32 {
+				if rowE0 < 0.0f32 {
+					let c = FastCeilI64(-rowE0 * invE0Dx)
+					if c > lo {
+						lo = c
+					}
+				}
+			} else if e0Dx < 0.0f32 {
+				let f = FastFloorI64(-rowE0 * invE0Dx)
+				if f < hi {
+					hi = f
+				}
+			} else if rowE0 < 0.0f32 {
+				lo = hi + 1
+			}
+			if e1Dx > 0.0f32 {
+				if rowE1 < 0.0f32 {
+					let c = FastCeilI64(-rowE1 * invE1Dx)
+					if c > lo {
+						lo = c
+					}
+				}
+			} else if e1Dx < 0.0f32 {
+				let f = FastFloorI64(-rowE1 * invE1Dx)
+				if f < hi {
+					hi = f
+				}
+			} else if rowE1 < 0.0f32 {
+				lo = hi + 1
+			}
+			if e2Dx > 0.0f32 {
+				if rowE2 < 0.0f32 {
+					let c = FastCeilI64(-rowE2 * invE2Dx)
+					if c > lo {
+						lo = c
+					}
+				}
+			} else if e2Dx < 0.0f32 {
+				let f = FastFloorI64(-rowE2 * invE2Dx)
+				if f < hi {
+					hi = f
+				}
+			} else if rowE2 < 0.0f32 {
+				lo = hi + 1
+			}
+			// Clamp exact boundary pixels for IEEE-754 edge agreement.
+			for lo <= hi {
+				let lof = lo as F32
+				if rowE0 + lof * e0Dx >= 0.0f32 && rowE1 + lof * e1Dx >= 0.0f32 && rowE2 + lof * e2Dx >= 0.0f32 {
+					break
+				}
+				lo += 1
+			}
+			for hi >= lo {
+				let hif = hi as F32
+				if rowE0 + hif * e0Dx >= 0.0f32 && rowE1 + hif * e1Dx >= 0.0f32 && rowE2 + hif * e2Dx >= 0.0f32 {
+					break
+				}
+				hi -= 1
+			}
+			if lo <= hi {
+				let xStart = minX + lo
+				let xEnd = minX + hi
+				let rowOff = y * sSize
+				let zStart = rowZ + lo as F32 * dzDx
+				let zEnd = rowZ + hi as F32 * dzDx
+				var x = xStart
+				var z = zStart
+				// SAFETY: xStart >= 0, xEnd < sSize, y in [0, sSize); sPtr pinned for sSize*sSize elems.
+				unsafe {
+					if zStart >= 0.0f32 && zStart <= 1.0f32 && zEnd >= 0.0f32 && zEnd <= 1.0f32 {
+						if x + 4 <= xEnd + 1 {
+							var vz = simd.F32x4.New(z, z + dz1, z + dz2, z + dz3)
+							let limit4 = xEnd - 2
+							for x < limit4 {
+								let p = sPtr + rowOff + x
+								simd.F32x4.Load(p).Min(vz).Store(p)
+								vz = vz.Add(vDz4)
+								x += 4
+							}
+							z = zStart + (x - xStart) as F32 * dzDx
+						}
+						for x <= xEnd {
+							let idx = rowOff + x
 							if z < sPtr[idx] {
 								sPtr[idx] = z
 							}
+							z += dzDx
+							x += 1
+						}
+					} else {
+						for x <= xEnd {
+							if z >= 0.0f32 && z <= 1.0f32 {
+								let idx = rowOff + x
+								if z < sPtr[idx] {
+									sPtr[idx] = z
+								}
+							}
+							z += dzDx
+							x += 1
 						}
 					}
-				} else if entered {
-					break
 				}
-				w0 += e0Dx
-				w1 += e1Dx
-				w2 += e2Dx
-				z += dzDx
-				x += 1
 			}
 			rowE0 += e0Dy
 			rowE1 += e1Dy

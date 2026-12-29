@@ -1,0 +1,533 @@
+//! `@NoGC` 4-pixel-wide `F32x4` NEON/SSE SIMD scanline helpers and single-directional
+//! shaders (`fastMode == 1` Blinn-Phong, `fastMode == 2` PbrLite).
+//!
+//! All SIMD clamps use cross-arch NaN-safe operand order (`lo.Max(hi.Min(v))`) so
+//! ARM64 `FMAX`/`FMIN` and x86_64 `MAXPS`/`MINPS` behave identically.
+
+@file:NoGC
+
+import core.math
+import core.simd
+
+/// Computes exact horizontal span `[lo, hi]` relative to `minXi` (`0 <= lo, hi <= spanW`)
+/// for a triangle scanline with 100% exact Top-Left fill rule parity.
+@NoGC
+fun ComputeSpanRow(
+	rowE0: F32,
+	rowE1: F32,
+	rowE2: F32,
+	e0Dx: F32,
+	e1Dx: F32,
+	e2Dx: F32,
+	invE0Dx: F32,
+	invE1Dx: F32,
+	invE2Dx: F32,
+	tl0: Bool,
+	tl1: Bool,
+	tl2: Bool,
+	spanW: I64,
+) -> struct(I64, I64) {
+	var lo: I64 = 0
+	var hi = spanW
+	if e0Dx > 0.0f32 {
+		if rowE0 <= 0.0f32 {
+			let c = FastCeilI64(-rowE0 * invE0Dx)
+			if c > lo {
+				lo = c
+			}
+		}
+	} else if e0Dx < 0.0f32 {
+		let f = FastFloorI64(-rowE0 * invE0Dx)
+		if f < hi {
+			hi = f
+		}
+	} else if (tl0 && rowE0 < 0.0f32) || (!tl0 && rowE0 <= 0.0f32) {
+		return .(1, 0)
+	}
+	if e1Dx > 0.0f32 {
+		if rowE1 <= 0.0f32 {
+			let c = FastCeilI64(-rowE1 * invE1Dx)
+			if c > lo {
+				lo = c
+			}
+		}
+	} else if e1Dx < 0.0f32 {
+		let f = FastFloorI64(-rowE1 * invE1Dx)
+		if f < hi {
+			hi = f
+		}
+	} else if (tl1 && rowE1 < 0.0f32) || (!tl1 && rowE1 <= 0.0f32) {
+		return .(1, 0)
+	}
+	if e2Dx > 0.0f32 {
+		if rowE2 <= 0.0f32 {
+			let c = FastCeilI64(-rowE2 * invE2Dx)
+			if c > lo {
+				lo = c
+			}
+		}
+	} else if e2Dx < 0.0f32 {
+		let f = FastFloorI64(-rowE2 * invE2Dx)
+		if f < hi {
+			hi = f
+		}
+	} else if (tl2 && rowE2 < 0.0f32) || (!tl2 && rowE2 <= 0.0f32) {
+		return .(1, 0)
+	}
+	// Tighten exact boundary pixels for IEEE-754 Top-Left edge parity.
+	var okLo = false
+	for lo <= hi && !okLo {
+		let lof = lo as F32
+		let w0 = rowE0 + lof * e0Dx
+		let w1 = rowE1 + lof * e1Dx
+		let w2 = rowE2 + lof * e2Dx
+		let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
+		let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
+		let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
+		if in0 && in1 && in2 {
+			okLo = true
+		} else {
+			lo += 1
+		}
+	}
+	var okHi = false
+	for hi >= lo && !okHi {
+		let hif = hi as F32
+		let w0 = rowE0 + hif * e0Dx
+		let w1 = rowE1 + hif * e1Dx
+		let w2 = rowE2 + hif * e2Dx
+		let in0 = if tl0 { w0 >= 0.0f32 } else { w0 > 0.0f32 }
+		let in1 = if tl1 { w1 >= 0.0f32 } else { w1 > 0.0f32 }
+		let in2 = if tl2 { w2 >= 0.0f32 } else { w2 > 0.0f32 }
+		if in0 && in1 && in2 {
+			okHi = true
+		} else {
+			hi -= 1
+		}
+	}
+	.(lo, hi)
+}
+
+@NoGC
+fun EvalSpecPowF32x4(vNH: simd.F32x4, sh: F32, shInt: I64) -> simd.F32x4 {
+	if shInt > 0 {
+		var res = simd.F32x4.Splat(1.0f32)
+		var base = vNH
+		var e = shInt
+		for e > 0 {
+			if (e & 1) != 0 {
+				res = res.Mul(base)
+			}
+			base = base.Mul(base)
+			e >>= 1
+		}
+		return res
+	}
+	let s0 = if vNH.x0 > 0.0f32 {
+		math.Pow(vNH.x0 as F64, sh as F64) as F32
+	} else {
+		0.0f32
+	}
+	let s1 = if vNH.x1 > 0.0f32 {
+		math.Pow(vNH.x1 as F64, sh as F64) as F32
+	} else {
+		0.0f32
+	}
+	let s2 = if vNH.x2 > 0.0f32 {
+		math.Pow(vNH.x2 as F64, sh as F64) as F32
+	} else {
+		0.0f32
+	}
+	let s3 = if vNH.x3 > 0.0f32 {
+		math.Pow(vNH.x3 as F64, sh as F64) as F32
+	} else {
+		0.0f32
+	}
+	simd.F32x4.New(s0, s1, s2, s3)
+}
+
+@NoGC
+fun PackStoreQuadRgba(
+	bPtr: *U32,
+	dPtr: *F32,
+	dstOff: I64,
+	dOff: I64,
+	outR: simd.F32x4,
+	outG: simd.F32x4,
+	outB: simd.F32x4,
+	outA: simd.F32x4,
+	vz: simd.F32x4,
+	mask: I64,
+) -> I64 {
+	let vZero = simd.F32x4.Zero()
+	let vOne = simd.F32x4.Splat(1.0f32)
+	let v255 = simd.F32x4.Splat(255.0f32)
+	let vHalf = simd.F32x4.Splat(0.5f32)
+	// Cross-arch NaN-safe clamp: zero.Max(one.Min(v)).
+	let vr = vZero.Max(vOne.Min(outR)).Mul(v255).Add(vHalf)
+	let vg = vZero.Max(vOne.Min(outG)).Mul(v255).Add(vHalf)
+	let vb = vZero.Max(vOne.Min(outB)).Mul(v255).Add(vHalf)
+	let va = vZero.Max(vOne.Min(outA)).Mul(v255).Add(vHalf)
+	var shaded: I64 = 0
+	// SAFETY: caller verified dstOff..dstOff+3 and dOff..dOff+3 are strictly inside surface/depth buffers.
+	unsafe {
+		if (mask & 1) != 0 {
+			bPtr[dstOff] = ((vr.x0 as U32) << 24u32) | ((vg.x0 as U32) << 16u32) | ((vb.x0 as U32) << 8u32) | (va.x0 as U32)
+			dPtr[dOff] = vz.x0
+			shaded += 1
+		}
+		if (mask & 2) != 0 {
+			bPtr[dstOff + 1] = ((vr.x1 as U32) << 24u32) | ((vg.x1 as U32) << 16u32) | ((vb.x1 as U32) << 8u32) | (va.x1 as U32)
+			dPtr[dOff + 1] = vz.x1
+			shaded += 1
+		}
+		if (mask & 4) != 0 {
+			bPtr[dstOff + 2] = ((vr.x2 as U32) << 24u32) | ((vg.x2 as U32) << 16u32) | ((vb.x2 as U32) << 8u32) | (va.x2 as U32)
+			dPtr[dOff + 2] = vz.x2
+			shaded += 1
+		}
+		if (mask & 8) != 0 {
+			bPtr[dstOff + 3] = ((vr.x3 as U32) << 24u32) | ((vg.x3 as U32) << 16u32) | ((vb.x3 as U32) << 8u32) | (va.x3 as U32)
+			dPtr[dOff + 3] = vz.x3
+			shaded += 1
+		}
+	}
+	shaded
+}
+
+@NoGC
+fun SampleShadowQuad(
+	sPtr: *F32,
+	sSize: I64,
+	sSizeF: F32,
+	sBias: F32,
+	pcf3x3: Bool,
+	vLsx: simd.F32x4,
+	vLsy: simd.F32x4,
+	vLsz: simd.F32x4,
+	vNl: simd.F32x4,
+	mask: I64,
+) -> simd.F32x4 {
+	let f0 = if (mask & 1) != 0 && vNl.x0 > 0.0f32 {
+		SampleShadowFactorFast(sPtr, sSize, sSizeF, vLsx.x0, vLsy.x0, vLsz.x0, sBias, pcf3x3)
+	} else {
+		0.0f32
+	}
+	let f1 = if (mask & 2) != 0 && vNl.x1 > 0.0f32 {
+		SampleShadowFactorFast(sPtr, sSize, sSizeF, vLsx.x1, vLsy.x1, vLsz.x1, sBias, pcf3x3)
+	} else {
+		0.0f32
+	}
+	let f2 = if (mask & 4) != 0 && vNl.x2 > 0.0f32 {
+		SampleShadowFactorFast(sPtr, sSize, sSizeF, vLsx.x2, vLsy.x2, vLsz.x2, sBias, pcf3x3)
+	} else {
+		0.0f32
+	}
+	let f3 = if (mask & 8) != 0 && vNl.x3 > 0.0f32 {
+		SampleShadowFactorFast(sPtr, sSize, sSizeF, vLsx.x3, vLsy.x3, vLsz.x3, sBias, pcf3x3)
+	} else {
+		0.0f32
+	}
+	simd.F32x4.New(f0, f1, f2, f3)
+}
+
+/// 4-pixel-wide `F32x4` SIMD Blinn-Phong shader for `fastMode == 1` (single directional light).
+@NoGC
+fun ShadeBlinnDirQuad(
+	cPtr: *F32,
+	texPtr: *U32,
+	sPtr: *F32,
+	bPtr: *U32,
+	dPtr: *F32,
+	dstOff: I64,
+	dOff: I64,
+	flags: I64,
+	texWH: I64,
+	mask: I64,
+	vz: simd.F32x4,
+	vWx: simd.F32x4,
+	vWy: simd.F32x4,
+	vWz: simd.F32x4,
+	vNxIn: simd.F32x4,
+	vNyIn: simd.F32x4,
+	vNzIn: simd.F32x4,
+	vU: simd.F32x4,
+	vV: simd.F32x4,
+	vLsx: simd.F32x4,
+	vLsy: simd.F32x4,
+	vLsz: simd.F32x4,
+) -> I64 {
+	let vZero = simd.F32x4.Zero()
+	let vOne = simd.F32x4.Splat(1.0f32)
+	let vTiny = simd.F32x4.Splat(1e-12f32)
+	let vNLen = vTiny.Max(vNxIn.Fma(vNxIn, vNyIn.Fma(vNyIn, vNzIn.Mul(vNzIn)))).Sqrt()
+	let vInvN = vOne.Div(vNLen)
+	let vNx = vNxIn.Mul(vInvN)
+	let vNy = vNyIn.Mul(vInvN)
+	let vNz = vNzIn.Mul(vInvN)
+
+	// SAFETY: cPtr pinned for CF_COUNT (63) elements for the synchronous draw call.
+	unsafe {
+		var vBr = simd.F32x4.Splat(cPtr[CF_MBR])
+		var vBg = simd.F32x4.Splat(cPtr[CF_MBG])
+		var vBb = simd.F32x4.Splat(cPtr[CF_MBB])
+		var vBa = simd.F32x4.Splat(cPtr[CF_MBA])
+		if (flags & SF_NEED_UV) != 0 {
+			let tw = (texWH >> 32) & 0xFFFFFFFF
+			let th = texWH & 0xFFFFFFFF
+			let twf = cPtr[CF_TWF]
+			let thf = cPtr[CF_THF]
+			let twm1f = cPtr[CF_TWM1F]
+			let thm1f = cPtr[CF_THM1F]
+			let rep = (flags & SF_TEX_REP) != 0
+			let bil = (flags & SF_TEX_BIL) != 0
+			let t0 = if (mask & 1) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x0, vV.x0)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			let t1 = if (mask & 2) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x1, vV.x1)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			let t2 = if (mask & 4) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x2, vV.x2)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			let t3 = if (mask & 8) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x3, vV.x3)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			vBr = vBr.Mul(simd.F32x4.New(t0.0, t1.0, t2.0, t3.0))
+			vBg = vBg.Mul(simd.F32x4.New(t0.1, t1.1, t2.1, t3.1))
+			vBb = vBb.Mul(simd.F32x4.New(t0.2, t1.2, t2.2, t3.2))
+			vBa = vBa.Mul(simd.F32x4.New(t0.3, t1.3, t2.3, t3.3))
+		}
+		var outR = vBr.Mul(simd.F32x4.Splat(cPtr[CF_AMBR]))
+		var outG = vBg.Mul(simd.F32x4.Splat(cPtr[CF_AMBG]))
+		var outB = vBb.Mul(simd.F32x4.Splat(cPtr[CF_AMBB]))
+
+		let vLx = simd.F32x4.Splat(cPtr[CF_D0LX])
+		let vLy = simd.F32x4.Splat(cPtr[CF_D0LY])
+		let vLz = simd.F32x4.Splat(cPtr[CF_D0LZ])
+		let vNlRaw = vNx.Fma(vLx, vNy.Fma(vLy, vNz.Mul(vLz)))
+		if vNlRaw.x0 > 0.0f32 || vNlRaw.x1 > 0.0f32 || vNlRaw.x2 > 0.0f32 || vNlRaw.x3 > 0.0f32 {
+			let vShF = if (flags & SF_NEED_SH) != 0 {
+				SampleShadowQuad(
+					sPtr,
+					(flags >> 25) & 0xFFFF,
+					cPtr[CF_SSIZEF],
+					cPtr[CF_SBIAS],
+					(flags & SF_PCF3X3) != 0,
+					vLsx,
+					vLsy,
+					vLsz,
+					vNlRaw,
+					mask,
+				)
+			} else {
+				simd.F32x4.New(
+					if vNlRaw.x0 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+					if vNlRaw.x1 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+					if vNlRaw.x2 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+					if vNlRaw.x3 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+				)
+			}
+			if vShF.x0 > 0.0f32 || vShF.x1 > 0.0f32 || vShF.x2 > 0.0f32 || vShF.x3 > 0.0f32 {
+				let vNlc = vZero.Max(vOne.Min(vNlRaw))
+				var vSpec = vZero
+				if (flags & SF_HAS_SPEC) != 0 {
+					let vVx = simd.F32x4.Splat(cPtr[CF_CAMX]).Sub(vWx)
+					let vVy = simd.F32x4.Splat(cPtr[CF_CAMY]).Sub(vWy)
+					let vVz = simd.F32x4.Splat(cPtr[CF_CAMZ]).Sub(vWz)
+					let vInvV = vOne.Div(vTiny.Max(vVx.Fma(vVx, vVy.Fma(vVy, vVz.Mul(vVz)))).Sqrt())
+					let vHx = vVx.Fma(vInvV, vLx)
+					let vHy = vVy.Fma(vInvV, vLy)
+					let vHz = vVz.Fma(vInvV, vLz)
+					let vInvH = vOne.Div(vTiny.Max(vHx.Fma(vHx, vHy.Fma(vHy, vHz.Mul(vHz)))).Sqrt())
+					let vNH = vZero.Max(vOne.Min(vNx.Fma(vHx, vNy.Fma(vHy, vNz.Mul(vHz))).Mul(vInvH)))
+					let mShI = ((flags >> 16) & 511) - 1
+					vSpec = EvalSpecPowF32x4(vNH, cPtr[CF_MSH], mShI)
+				}
+				let vDr = simd.F32x4.Splat(cPtr[CF_D0R]).Mul(vShF)
+				let vDg = simd.F32x4.Splat(cPtr[CF_D0G]).Mul(vShF)
+				let vDb = simd.F32x4.Splat(cPtr[CF_D0B]).Mul(vShF)
+				outR = vDr.Fma(vBr.Fma(vNlc, simd.F32x4.Splat(cPtr[CF_MSR]).Mul(vSpec)), outR)
+				outG = vDg.Fma(vBg.Fma(vNlc, simd.F32x4.Splat(cPtr[CF_MSG]).Mul(vSpec)), outG)
+				outB = vDb.Fma(vBb.Fma(vNlc, simd.F32x4.Splat(cPtr[CF_MSB]).Mul(vSpec)), outB)
+			}
+		}
+		PackStoreQuadRgba(bPtr, dPtr, dstOff, dOff, outR, outG, outB, vBa, vz, mask)
+	}
+}
+
+/// 4-pixel-wide `F32x4` SIMD PbrLite shader for `fastMode == 2` (single directional light).
+@NoGC
+fun ShadePbrDirQuad(
+	cPtr: *F32,
+	texPtr: *U32,
+	sPtr: *F32,
+	bPtr: *U32,
+	dPtr: *F32,
+	dstOff: I64,
+	dOff: I64,
+	flags: I64,
+	texWH: I64,
+	mask: I64,
+	vz: simd.F32x4,
+	vWx: simd.F32x4,
+	vWy: simd.F32x4,
+	vWz: simd.F32x4,
+	vNxIn: simd.F32x4,
+	vNyIn: simd.F32x4,
+	vNzIn: simd.F32x4,
+	vU: simd.F32x4,
+	vV: simd.F32x4,
+	vLsx: simd.F32x4,
+	vLsy: simd.F32x4,
+	vLsz: simd.F32x4,
+) -> I64 {
+	let vZero = simd.F32x4.Zero()
+	let vOne = simd.F32x4.Splat(1.0f32)
+	let vTiny = simd.F32x4.Splat(1e-12f32)
+	let vNLen = vTiny.Max(vNxIn.Fma(vNxIn, vNyIn.Fma(vNyIn, vNzIn.Mul(vNzIn)))).Sqrt()
+	let vInvN = vOne.Div(vNLen)
+	let vNx = vNxIn.Mul(vInvN)
+	let vNy = vNyIn.Mul(vInvN)
+	let vNz = vNzIn.Mul(vInvN)
+
+	// SAFETY: cPtr pinned for CF_COUNT (63) elements for the synchronous draw call.
+	unsafe {
+		var vBr = simd.F32x4.Splat(cPtr[CF_MBR])
+		var vBg = simd.F32x4.Splat(cPtr[CF_MBG])
+		var vBb = simd.F32x4.Splat(cPtr[CF_MBB])
+		var vBa = simd.F32x4.Splat(cPtr[CF_MBA])
+		if (flags & SF_NEED_UV) != 0 {
+			let tw = (texWH >> 32) & 0xFFFFFFFF
+			let th = texWH & 0xFFFFFFFF
+			let twf = cPtr[CF_TWF]
+			let thf = cPtr[CF_THF]
+			let twm1f = cPtr[CF_TWM1F]
+			let thm1f = cPtr[CF_THM1F]
+			let rep = (flags & SF_TEX_REP) != 0
+			let bil = (flags & SF_TEX_BIL) != 0
+			let t0 = if (mask & 1) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x0, vV.x0)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			let t1 = if (mask & 2) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x1, vV.x1)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			let t2 = if (mask & 4) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x2, vV.x2)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			let t3 = if (mask & 8) != 0 {
+				SampleTexFlat(texPtr, tw, th, twf, thf, twm1f, thm1f, rep, bil, vU.x3, vV.x3)
+			} else {
+				.(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+			}
+			vBr = vBr.Mul(simd.F32x4.New(t0.0, t1.0, t2.0, t3.0))
+			vBg = vBg.Mul(simd.F32x4.New(t0.1, t1.1, t2.1, t3.1))
+			vBb = vBb.Mul(simd.F32x4.New(t0.2, t1.2, t2.2, t3.2))
+			vBa = vBa.Mul(simd.F32x4.New(t0.3, t1.3, t2.3, t3.3))
+		}
+		let vAmbFac = simd.F32x4.Splat(cPtr[CF_MAMBF])
+		var outR = vBr.Mul(simd.F32x4.Splat(cPtr[CF_AMBR])).Mul(vAmbFac)
+		var outG = vBg.Mul(simd.F32x4.Splat(cPtr[CF_AMBG])).Mul(vAmbFac)
+		var outB = vBb.Mul(simd.F32x4.Splat(cPtr[CF_AMBB])).Mul(vAmbFac)
+
+		let vLx = simd.F32x4.Splat(cPtr[CF_D0LX])
+		let vLy = simd.F32x4.Splat(cPtr[CF_D0LY])
+		let vLz = simd.F32x4.Splat(cPtr[CF_D0LZ])
+		let vNlRaw = vNx.Fma(vLx, vNy.Fma(vLy, vNz.Mul(vLz)))
+		if vNlRaw.x0 > 0.0f32 || vNlRaw.x1 > 0.0f32 || vNlRaw.x2 > 0.0f32 || vNlRaw.x3 > 0.0f32 {
+			let vShF = if (flags & SF_NEED_SH) != 0 {
+				SampleShadowQuad(
+					sPtr,
+					(flags >> 25) & 0xFFFF,
+					cPtr[CF_SSIZEF],
+					cPtr[CF_SBIAS],
+					(flags & SF_PCF3X3) != 0,
+					vLsx,
+					vLsy,
+					vLsz,
+					vNlRaw,
+					mask,
+				)
+			} else {
+				simd.F32x4.New(
+					if vNlRaw.x0 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+					if vNlRaw.x1 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+					if vNlRaw.x2 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+					if vNlRaw.x3 > 0.0f32 { 1.0f32 } else { 0.0f32 },
+				)
+			}
+			if vShF.x0 > 0.0f32 || vShF.x1 > 0.0f32 || vShF.x2 > 0.0f32 || vShF.x3 > 0.0f32 {
+				let vNlc = vZero.Max(vOne.Min(vNlRaw))
+				let vVx = simd.F32x4.Splat(cPtr[CF_CAMX]).Sub(vWx)
+				let vVy = simd.F32x4.Splat(cPtr[CF_CAMY]).Sub(vWy)
+				let vVz = simd.F32x4.Splat(cPtr[CF_CAMZ]).Sub(vWz)
+				let vInvV = vOne.Div(vTiny.Max(vVx.Fma(vVx, vVy.Fma(vVy, vVz.Mul(vVz)))).Sqrt())
+				let vVdx = vVx.Mul(vInvV)
+				let vVdy = vVy.Mul(vInvV)
+				let vVdz = vVz.Mul(vInvV)
+				let vMinNdv = simd.F32x4.Splat(0.001f32)
+				let vNDotV = vMinNdv.Max(vOne.Min(vNx.Fma(vVdx, vNy.Fma(vVdy, vNz.Mul(vVdz)))))
+				let vOmk = simd.F32x4.Splat(cPtr[CF_MOMK])
+				let vKSmith = simd.F32x4.Splat(cPtr[CF_MKS])
+				let vGV = vNDotV.Div(vNDotV.Fma(vOmk, vKSmith))
+				let vHxRaw = vLx.Add(vVdx)
+				let vHyRaw = vLy.Add(vVdy)
+				let vHzRaw = vLz.Add(vVdz)
+				let vInvH = vOne.Div(vTiny.Max(vHxRaw.Fma(vHxRaw, vHyRaw.Fma(vHyRaw, vHzRaw.Mul(vHzRaw)))).Sqrt())
+				let vHx = vHxRaw.Mul(vInvH)
+				let vHy = vHyRaw.Mul(vInvH)
+				let vHz = vHzRaw.Mul(vInvH)
+				let vNH = vZero.Max(vOne.Min(vNx.Fma(vHx, vNy.Fma(vHy, vNz.Mul(vHz)))))
+				let vVH = vZero.Max(vOne.Min(vVdx.Fma(vHx, vVdy.Fma(vHy, vVdz.Mul(vHz)))))
+				let vA2 = simd.F32x4.Splat(cPtr[CF_MA2])
+				let vA2m1 = simd.F32x4.Splat(cPtr[CF_MA2M1])
+				let vDTerm = vNH.Mul(vNH).Fma(vA2m1, vOne)
+				let vDDenom = simd.F32x4
+					.Splat(1e-7f32)
+					.Max(simd.F32x4.Splat(PI_F32).Mul(vDTerm.Mul(vDTerm)))
+				let vNdf = vA2.Div(vDDenom)
+				let vGL = vNlc.Div(vNlc.Fma(vOmk, vKSmith))
+				let vFu = vOne.Sub(vVH)
+				let vFu2 = vFu.Mul(vFu)
+				let vFresBase = vFu2.Mul(vFu2).Mul(vFu)
+				let vMetal = simd.F32x4.Splat(cPtr[CF_MMET])
+				let vF0Base = simd.F32x4.Splat(0.04f32)
+				let vF0r = vBr.Sub(vF0Base).Fma(vMetal, vF0Base)
+				let vF0g = vBg.Sub(vF0Base).Fma(vMetal, vF0Base)
+				let vF0b = vBb.Sub(vF0Base).Fma(vMetal, vF0Base)
+				let vFr = vOne.Sub(vF0r).Fma(vFresBase, vF0r)
+				let vFg = vOne.Sub(vF0g).Fma(vFresBase, vF0g)
+				let vFb = vOne.Sub(vF0b).Fma(vFresBase, vF0b)
+				let vSpecDen = simd.F32x4
+					.Splat(4.0f32)
+					.Mul(vNDotV)
+					.Mul(vNlc)
+					.Add(simd.F32x4.Splat(1e-4f32))
+				let vSpec = vNdf.Mul(vGV).Mul(vGL).Div(vSpecDen)
+				let vKdPi = simd.F32x4.Splat(cPtr[CF_MKD] * INV_PI_F32)
+				let vRad = vShF.Mul(vNlc)
+				let vDr = simd.F32x4.Splat(cPtr[CF_D0R]).Mul(vRad)
+				let vDg = simd.F32x4.Splat(cPtr[CF_D0G]).Mul(vRad)
+				let vDb = simd.F32x4.Splat(cPtr[CF_D0B]).Mul(vRad)
+				outR = vDr.Fma(vOne.Sub(vFr).Mul(vBr).Fma(vKdPi, vFr.Mul(vSpec)), outR)
+				outG = vDg.Fma(vOne.Sub(vFg).Mul(vBg).Fma(vKdPi, vFg.Mul(vSpec)), outG)
+				outB = vDb.Fma(vOne.Sub(vFb).Mul(vBb).Fma(vKdPi, vFb.Mul(vSpec)), outB)
+			}
+		}
+		PackStoreQuadRgba(bPtr, dPtr, dstOff, dOff, outR, outG, outB, vBa, vz, mask)
+	}
+}
