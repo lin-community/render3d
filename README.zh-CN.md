@@ -1,8 +1,19 @@
 # render3d
 
+[English](README.md) | 简体中文
+
 纯 Lin（`[pure]`）3D 场景图、程序化几何体、glTF 2.0 场景导入与 CPU 线性混合蒙皮（LBS）、扁平 Arena SAH BVH 射线拾取与滑动碰撞、**扫描线 `@NoGC` SIMD 软件光栅化器**（`SoftRenderer3d`，直出 `draw2d.SurfaceRgba`），以及 **`LWG3` WebGPU** 小端二进制命令流编码器。
 
 零 FFI、零 `@Extern` / `@Link`，可无缝编译至 Native（x86_64 / ARM64）、`wasm32` 与 JS 目标。
+
+## 安装
+
+```toml
+[dependencies]
+"lin-community/render3d" = "0.1.3"
+```
+
+要求 Lin `>=0.22.0`。
 
 ## 全局数学与色彩约定
 
@@ -58,7 +69,7 @@ fun RenderDemo(var target: draw2d.SurfaceRgba) -> Unit ! render3d.Render3dError 
 - **glTF 与蒙皮**：`FromGltfScene`, `ApplySkinningInto`
 - **渲染队列**：`RenderList`, `DrawCall3d`（`PackFrameUniformsInto`, `PackObjectUniformInto`）
 - **软件光栅**：`SoftRenderer3d`, `SoftRenderConfig`（紧致扫描线增量半空间边函数、裁剪旁路与提前背面/视口剔除、Top-Left 填充规则、Sutherland-Hodgman 近平面裁剪、Early-Z、透视校正插值、顶点插值方向光阴影、3x3 PCF、`@NoGC` 扁平标量着色核 + `FastInvSqrtF32` / `FastPowIntF32`、双线性采样）
-- **BVH 拾取**：`Bvh3d`, `PickHit3d`（SAH 扁平 Arena BVH、Möller-Trumbore `Raycast`、`OverlapSphere`、`SlideSphere`、`SlideCapsule`）
+- **BVH 拾取**：`Bvh3d`, `PickHit3d`（SAH 扁平 Arena BVH，采用栈分配射线遍历消除逐射线堆分配；Möller-Trumbore `Raycast`、`OverlapSphere`、`SlideSphere`、`SlideCapsule`）
 - **WebGPU 二进制流**：`Lwg3Writer`, `Lwg3Header`, `ParseLwg3Header`, `ValidateLwg3Stream`（`"LWG3"` v1，操作码 `0x01`–`0x0A`）
 
 ## 本地验证
@@ -73,7 +84,7 @@ lin test --no-cache --race -v .
 
 ## Performance Baselines（性能基准：`0.1.0` → `0.1.2`）
 
-实测环境：`lin bench 0.21.3` | `aarch64-macos`（`--samples 5 --warmup 50ms --time 200ms`）。注：本次 `0.1.2` 基准在后台高负载下执行（`load avg 8.89–12.88`），括号内附 `0.1.1` 低负载参考值。
+历史基线，实测环境：`lin bench 0.21.3` | `aarch64-macos`（`--samples 5 --warmup 50ms --time 200ms`），早于 `0.1.3` 栈分配 BVH 射线遍历优化。注：本次 `0.1.2` 基准在后台高负载下执行（`load avg 8.89–12.88`），括号内附 `0.1.1` 低负载参考值。
 
 | 基准项 | 优化前 (`0.1.0`) | `0.1.2`（load `8.89–12.88`） | 较 `0.1.0` 加速比 | 波动 | 分配 / 次 (`0.1.2`) | 说明 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -92,7 +103,7 @@ lin test --no-cache --race -v .
 - `fastMode == 3` 通用回退路径（`soft_raster_general.lin`, `soft_shade_fast.lin`, `soft_shade_fast_api.lin`，经 `soft_raster_dispatch.lin` 分发）升级为 `@NoGC` `RasterizeGeneralLoopNoGc` + `ShadeGeneralFlat`，并通过 `fixed` 原始 `*F32`/`*Bool` 指针访问光源数组。
 - `soft_opt_diff_test.lin` 与 `soft_opt_diff2_test.lin` 覆盖全部 `fastMode 1–7` 与 `3` 与参考 `ShadeFragment` 对拍通过（`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left 零裂缝, Early-Z 深度一致）。
 
-`Bvh3d.Raycast` 栈复用与 `SoftRenderer3d` 分带并行将作为 v0.2 优化方向。
+后续更新已将 `Bvh3d.Raycast` 改为栈分配遍历以消除逐射线堆分配；`SoftRenderer3d` 分带并行将作为 v0.2 优化方向。
 
 ## Known Limitations（已知限制）
 

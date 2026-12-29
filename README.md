@@ -1,8 +1,19 @@
 # render3d
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin (`[pure]`) 3D scene graph, procedural geometry, glTF 2.0 scene importer & CPU Linear Blend Skinning, flat-arena SAH BVH ray picking & sliding collision, **scanline `@NoGC` SIMD software rasterizer** (`SoftRenderer3d` outputting directly to `draw2d.SurfaceRgba`), and **`LWG3` WebGPU** little-endian binary command stream encoder.
 
 Zero FFI, zero `@Extern` / `@Link` — compiles cleanly to Native (x86_64 / ARM64), `wasm32`, and JS targets.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/render3d" = "0.1.3"
+```
+
+Requires Lin `>=0.22.0`.
 
 ## Conventions
 
@@ -58,7 +69,7 @@ fun RenderDemo(var target: draw2d.SurfaceRgba) -> Unit ! render3d.Render3dError 
 - **glTF & Skinning**: `FromGltfScene`, `ApplySkinningInto`
 - **Render Queue**: `RenderList`, `DrawCall3d` (`PackFrameUniformsInto`, `PackObjectUniformInto`)
 - **Software Rasterizer**: `SoftRenderer3d`, `SoftRenderConfig` (tight scanline incremental half-space edge functions, clip-bypass & early backface/screen culling, Top-Left fill rule, Sutherland-Hodgman near-plane clip, Early-Z, perspective-correct interpolation, vertex-interpolated directional shadow map, 3x3 PCF, `@NoGC` flat-scalar shaders with `FastInvSqrtF32` / `FastPowIntF32`, bilinear sampling)
-- **Spatial Picking**: `Bvh3d`, `PickHit3d` (SAH flat-arena BVH, Möller-Trumbore `Raycast`, `OverlapSphere`, `SlideSphere`, `SlideCapsule`)
+- **Spatial Picking**: `Bvh3d`, `PickHit3d` (SAH flat-arena BVH with stack-allocated raycast traversal eliminating per-ray heap allocations, Möller-Trumbore `Raycast`, `OverlapSphere`, `SlideSphere`, `SlideCapsule`)
 - **WebGPU Wire Protocol**: `Lwg3Writer`, `Lwg3Header`, `ParseLwg3Header`, `ValidateLwg3Stream` (`"LWG3"` v1, opcodes `0x01`–`0x0A`)
 
 ## Verification
@@ -73,7 +84,7 @@ lin test --no-cache --race -v .
 
 ## Performance Baselines (`0.1.0` → `0.1.2`)
 
-Measured with `lin bench 0.21.3` on `aarch64-macos` (`--samples 5 --warmup 50ms --time 200ms`). Note: the `0.1.2` run executed under elevated background load (`load avg 8.89–12.88`); low-load `0.1.1` medians are noted for comparison.
+Historical baseline measured with `lin bench 0.21.3` on `aarch64-macos` (`--samples 5 --warmup 50ms --time 200ms`), prior to the `0.1.3` stack-allocated BVH raycast traversal optimization. Note: the `0.1.2` run executed under elevated background load (`load avg 8.89–12.88`); low-load `0.1.1` medians are noted for comparison.
 
 | Benchmark | Before (`0.1.0`) | `0.1.2` (load `8.89–12.88`) | Speedup vs `0.1.0` | Variance | Allocs / op (`0.1.2`) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -92,7 +103,7 @@ Measured with `lin bench 0.21.3` on `aarch64-macos` (`--samples 5 --warmup 50ms 
 - Converted `fastMode == 3` fallback (`soft_raster_general.lin`, `soft_shade_fast.lin`, `soft_shade_fast_api.lin`, dispatched via `soft_raster_dispatch.lin`) to `@NoGC` `RasterizeGeneralLoopNoGc` + `ShadeGeneralFlat` using `fixed`-pinned `*F32`/`*Bool` light-array pointers.
 - Differential parity verified in `soft_opt_diff_test.lin` and `soft_opt_diff2_test.lin` across all modes `fastMode 1–7` & `3` vs reference `ShadeFragment` (`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left zero cracks, Early-Z depth match).
 
-Per-ray stack scratch reuse for `Bvh3d.Raycast` and future row-strip parallelism for `SoftRenderer3d` are planned optimizations for v0.2.
+Subsequent updates converted `Bvh3d.Raycast` to stack-allocated traversal to eliminate per-ray heap allocations. Future row-strip parallelism for `SoftRenderer3d` is a planned optimization for v0.2.
 
 ## Known Limitations
 
