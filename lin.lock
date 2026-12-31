@@ -5,36 +5,36 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.1"
-rev = "ec2f298f5dd3c3a1d7bbaee1ad3c9f3586ab3d82"
+rev = "b0865a991579fa8ea768bd3d45bde9497ca2f3fa"
 pkg = "lin-community/bytes"
-version = "0.3.5"
+version = "0.3.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "draw2d"
 git = "https://github.com/lin-community/draw2d.git"
 requested = "version:>=0.2.2"
-rev = "4a194a2e600448cb310175b5582b9b1c74d4d077"
+rev = "a19985eb8de6d80f9ce544cbe3113fc81acb63f5"
 pkg = "lin-community/draw2d"
-version = "0.2.2"
+version = "0.3.0"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gltf"
 git = "https://github.com/lin-community/gltf.git"
 requested = "version:>=0.2.0"
-rev = "35a7edb8f9a54b9f7d73d326b7a6349f44ce6d99"
+rev = "73dda3d6bd751c95ec2171f271bab52cd2bf8858"
 pkg = "lin-community/gltf"
-version = "0.2.0"
+version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
-requested = "version:>=0.3.0"
-rev = "6de29c4e14087dd100a5890bad74c37620bd4688"
+requested = "version:>=0.3.3"
+rev = "80cbb61c094278fee5d8d476a7979c2ed66a965f"
 pkg = "lin-community/gzip"
-version = "0.3.0"
+version = "0.3.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -42,9 +42,9 @@ deps = ["bytes"]
 name = "image"
 git = "https://github.com/lin-community/image.git"
 requested = "version:>=0.2.3"
-rev = "ecf291e1d6f0274a24125d920b84ef4a0262ad16"
+rev = "1e5960dbd3d6452c6f25521933c6c1693bf23d63"
 pkg = "lin-community/image"
-version = "0.2.3"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["gzip"]
 
@@ -52,7 +52,7 @@ deps = ["gzip"]
 name = "vecmath"
 git = "https://github.com/lin-community/vecmath.git"
 requested = "version:>=0.3.0"
-rev = "5b5cbf9edcf342a028e3299b13c09d1e23ebf12d"
+rev = "dcbb50e54e94eb337e81941825791374604d848a"
 pkg = "lin-community/vecmath"
-version = "0.3.0"
+version = "0.3.2"
 registry = "https://linlang-dev.github.io/packages"
