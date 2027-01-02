@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-"lin-community/render3d" = "0.1.6"
+"lin-community/render3d" = "0.2.0"
 ```
 
 要求 Lin `>=0.22.0`。
@@ -71,6 +71,8 @@ fun RenderDemo(var target: draw2d.SurfaceRgba) -> Unit ! render3d.Render3dError 
 - **软件光栅**：`SoftRenderer3d`, `SoftRenderConfig`（紧致扫描线增量半空间边函数、裁剪旁路与提前背面/视口剔除、Top-Left 填充规则、Sutherland-Hodgman 近平面裁剪、Early-Z、透视校正插值、顶点插值方向光阴影、3x3 PCF、`@NoGC` 扁平标量着色核 + `FastInvSqrtF32` / `FastPowIntF32`、双线性采样）
 - **BVH 拾取**：`Bvh3d`, `PickHit3d`（SAH 扁平 Arena BVH，采用栈分配射线遍历消除逐射线堆分配；Möller-Trumbore `Raycast`、`OverlapSphere`、`SlideSphere`、`SlideCapsule`）
 - **WebGPU 二进制流**：`Lwg3Writer`, `Lwg3Header`, `ParseLwg3Header`, `ValidateLwg3Stream`（`"LWG3"` v1，操作码 `0x01`–`0x0A`）
+- **KTX2 容器解析（`0.2.0`，`src/ktx2.lin`）**：`ParseKtx2Header`、`ParseKtx2`、`ParseKtx2WithLimits`、`Ktx2LevelSlice`、`EncodeKtx2Container`、`InspectKtx2Format`（BC7/ETC2/ASTC/RGBA8/RGBA16F/BasisUniversal）、`Ktx2Supercompression` 与 Khronos Basic DFD 描述符校验（零 `unsafe`、零外部依赖）
+- **帧耗时分析与 HUD（`0.2.0`，`src/profiler_hud.lin`）**：`FrameProfiler` 环形缓冲（`BeginFrame`/`RecordPass`/`RecordCounters`/`EndFrame`/`PushFrame`）、零分配 `ComputePercentilesInto`（P50 / P95 / P99.9 / 平均 FPS）、`HudSnapshot` 与 `FormatHudText`
 
 ## 本地验证
 
@@ -98,6 +100,16 @@ lin test --no-cache --ubsan -v .
 | `BenchSoftRenderTexturedCube320x180` | `3.6 ms` | **`1.2 ms`** | **`3.00×`** | `±4.6%` | `0 B / 0` | 双线性纹理 Blinn-Phong 立方体，320×180（`833 FPS`，4 像素宽 `F32x4` 扫描线 + 4 通道 SIMD 双线性滤波） |
 | `BenchBvhRaycast1000Rays` | `232.9 µs` | **`188.3 µs`** | **`1.24×`** | `±2.3%` | `0 B / 0` | 2k 三角形球体 BVH 上 1,000 条射线（叶子连续三角形布局 + 从近到远 `@NoGC` 栈遍历） |
 
+### `0.2.0` KTX2 与帧分析器基线（`Lin 0.22.0`，`aarch64-macos`）
+
+实测命令：`lin bench --opt speed --time 100ms --samples 3 .`：
+
+| 基准项 | 中位数 | 均值 | 吞吐率 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchParseKtx2HeaderOnly` | **`68.7 ns`** | `69.2 ns` | **`1.08 GB/s`** | **`0 B`** | **`0`** |
+| `BenchParseKtx2Bc7WithDfd` | **`610.6 ns`** | `611.0 ns` | **`805.9 MB/s`** | `129 B` | `2` |
+| `BenchProfilerPercentiles120Frames` | **`5.4 us`** | `5.4 us` | — | **`0 B`** | **`0`** |
+
 `0.1.4` 将几何变换、骨骼蒙皮、BVH 射线拾取与软件光栅核心全面升级至 4 像素宽 `core.simd.F32x4`（x86_64 下同步支持 `F32x8` AVX2），全程 `0 B / 0 allocs/op`：
 - **精确 Top-Left 水平 Span 裁剪 + 4 像素宽 `F32x4` 扫描线着色器**（`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_blinn_dir.lin`, `soft_raster_pbr_dir.lin`, `soft_raster_pt2.lin`, `soft_raster_pbr_pt2.lin`, `soft_raster_hf.lin`）：逐行代数求解精确 `[xStart, xEnd]` 跨度（零空像素扫描、与 Top-Left 填充规则逐像素一致），按 4 像素 `F32x4` 步进线性化透视属性，内置 4 像素 Early-Z 跳过、硬件 `F32x4.Sqrt()` 法线/视线/半程归一化、4 路二进制快速幂 Blinn 高光、4 路 Cook-Torrance PBR（GGX/Smith/Schlick）、4 路点光源/半球光/雾效、跨架构 NaN 安全截断（`lo.Max(hi.Min(v))`）以及 4 通道 `F32x4` 双线性纹理采样。
 - **4 路 SIMD 阴影贴图光栅化与深度缓冲清零**（`soft_shadow.lin`, `simd_dispatch_other.lin`, `simd_dispatch_x64.lin`）：`@NoGC` 精确 Span `F32x4.Min` 阴影深度写入、4× 展开固定指针 `ClearF32BufferSimd` 以及 2× 展开固定指针 `TransformVerticesSoaSimd`。
@@ -110,7 +122,7 @@ lin test --no-cache --ubsan -v .
 - v0.1 软光栅采用单线程 CPU 执行，适合 320x180–960x540 预览与无头 CI 黄金图验证；大分辨率高帧率场景请切换 `LWG3` WebGPU 或 `gfx-ffi` OpenGL 3.3 Core 硬件后端。
 - v0.1 仅支持 1 级方向光阴影贴图，点光源暂不投射全向立方体阴影。
 - 当无预存切线时，`SoftRenderer3d` 中的法线贴图退化为几何插值法线（硬件后端可完整采样）。
-- 暂不支持 Morph Targets、Draco/KTX2 压缩纹理、IBL、SSAO 与 Bloom。
+- 暂不支持 Morph Targets、GPU 块压缩纹理解码（`0.2.0` 解析 KTX2 容器头、DFD 与 mip 索引，不含 BasisLZ/BC7/ETC2/ASTC 像素转码）、Draco、IBL、SSAO 与 Bloom。
 
 ## 许可证
 

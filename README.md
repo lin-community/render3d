@@ -10,7 +10,7 @@ Zero FFI, zero `@Extern` / `@Link` — compiles cleanly to Native (x86_64 / ARM6
 
 ```toml
 [dependencies]
-"lin-community/render3d" = "0.1.6"
+"lin-community/render3d" = "0.2.0"
 ```
 
 Requires Lin `>=0.22.0`.
@@ -71,6 +71,8 @@ fun RenderDemo(var target: draw2d.SurfaceRgba) -> Unit ! render3d.Render3dError 
 - **Software Rasterizer**: `SoftRenderer3d`, `SoftRenderConfig` (tight scanline incremental half-space edge functions, clip-bypass & early backface/screen culling, Top-Left fill rule, Sutherland-Hodgman near-plane clip, Early-Z, perspective-correct interpolation, vertex-interpolated directional shadow map, 3x3 PCF, `@NoGC` flat-scalar shaders with `FastInvSqrtF32` / `FastPowIntF32`, bilinear sampling)
 - **Spatial Picking**: `Bvh3d`, `PickHit3d` (SAH flat-arena BVH with stack-allocated raycast traversal eliminating per-ray heap allocations, Möller-Trumbore `Raycast`, `OverlapSphere`, `SlideSphere`, `SlideCapsule`)
 - **WebGPU Wire Protocol**: `Lwg3Writer`, `Lwg3Header`, `ParseLwg3Header`, `ValidateLwg3Stream` (`"LWG3"` v1, opcodes `0x01`–`0x0A`)
+- **KTX2 Container Metadata (`0.2.0`, `src/ktx2.lin`)**: `ParseKtx2Header`, `ParseKtx2`, `ParseKtx2WithLimits`, `Ktx2LevelSlice`, `EncodeKtx2Container`, `InspectKtx2Format` (BC7, ETC2, ASTC 4×4/8×8, RGBA8/RGBA16F, BasisUniversal), `Ktx2Supercompression`, and Khronos Basic DFD descriptor validation (`0 unsafe`, `0` external deps)
+- **Frame Profiler & HUD (`0.2.0`, `src/profiler_hud.lin`)**: `FrameProfiler` ring buffer (`BeginFrame`/`RecordPass`/`RecordCounters`/`EndFrame`/`PushFrame`), zero-alloc `ComputePercentilesInto` (P50 / P95 / P99.9 / FPS), `HudSnapshot`, and `FormatHudText`
 
 ## Verification
 
@@ -98,6 +100,16 @@ Measured serially on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-r
 | `BenchSoftRenderTexturedCube320x180` | `3.6 ms` | **`1.2 ms`** | **`3.00×`** | `±4.6%` | `0 B / 0` | Textured Blinn-Phong cube, 320×180 (`833 FPS`, 4-wide `F32x4` scanline + 4-channel SIMD bilinear) |
 | `BenchBvhRaycast1000Rays` | `232.9 µs` | **`188.3 µs`** | **`1.24×`** | `±2.3%` | `0 B / 0` | 1,000 rays against 2k-tri sphere BVH (leaf-contiguous triangles + front-to-back `@NoGC` stack traversal) |
 
+### `0.2.0` KTX2 & Frame Profiler Baselines (`Lin 0.22.0`, `aarch64-macos`)
+
+Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
+
+| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchParseKtx2HeaderOnly` | **`68.7 ns`** | `69.2 ns` | **`1.08 GB/s`** | **`0 B`** | **`0`** |
+| `BenchParseKtx2Bc7WithDfd` | **`610.6 ns`** | `611.0 ns` | **`805.9 MB/s`** | `129 B` | `2` |
+| `BenchProfilerPercentiles120Frames` | **`5.4 us`** | `5.4 us` | — | **`0 B`** | **`0`** |
+
 `0.1.4` upgrades the hot geometry, skinning, BVH, and software rasterizer pipelines to 4-pixel-wide `core.simd.F32x4` (and `F32x8` AVX2 on x86_64) at `0 B / 0 allocs/op`:
 - **Exact Top-Left Horizontal Span Clipping + 4-wide `F32x4` Scanline Shaders** (`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_blinn_dir.lin`, `soft_raster_pbr_dir.lin`, `soft_raster_pt2.lin`, `soft_raster_pbr_pt2.lin`, `soft_raster_hf.lin`): computes exact `[xStart, xEnd]` per scanline (zero empty pixels scanned, bit-exact Top-Left coverage), steps linearized perspective gradients across 4-pixel `F32x4` chunks with 4-wide Early-Z skip, hardware `F32x4.Sqrt()` normal/view/half normalization, 4-wide binary-exponentiation Blinn specular, 4-wide Cook-Torrance PBR GGX/Smith/Schlick, 4-wide point lights / hemisphere / fog, cross-arch NaN-safe clamps (`lo.Max(hi.Min(v))`), and 4-channel `F32x4` bilinear texture filtering.
 - **4-wide SIMD Shadow Map Rasterizer & Depth Clears** (`soft_shadow.lin`, `simd_dispatch_other.lin`, `simd_dispatch_x64.lin`): `@NoGC` exact-span `F32x4.Min` shadow depth writing, 4× unrolled pinned `ClearF32BufferSimd`, and 2× unrolled pinned `TransformVerticesSoaSimd`.
@@ -110,7 +122,7 @@ Measured serially on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-r
 - Single-threaded CPU software rasterizer suited for 320x180–960x540 previews and headless golden-image tests; use `LWG3` WebGPU or `gfx-ffi` OpenGL 3.3 Core for high-resolution real-time scenes.
 - Only 1-level directional shadow mapping is implemented in v0.1; point lights do not cast omnidirectional cube shadows.
 - Normal maps in `SoftRenderer3d` fall back to interpolated geometric normals when tangents are not present (hardware backends may sample full tangent-space normal maps).
-- Morph targets, Draco/KTX2 compressed textures, IBL, SSAO, and Bloom are out of scope for v0.1.
+- Morph targets, GPU block-texture transcoding (BasisLZ/BC7/ETC2/ASTC decompression to RGBA; `0.2.0` parses KTX2 container headers, DFD, and mip indices), Draco, IBL, SSAO, and Bloom are out of scope.
 
 ## License
 

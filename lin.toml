@@ -1,10 +1,10 @@
 [package]
 name = "render3d"
-version = "0.1.6"
+version = "0.2.0"
 lin = ">=0.22.0"
 entry = "src"
-description = "Pure-Lin 3D scene graph, glTF skinning, BVH picking, 2x2-quad SIMD software rasterizer, and LWG3 WebGPU wire encoder."
-description_zh = "纯 Lin 3D 场景图、glTF 蒙皮、BVH 射线拾取、2x2 Quad SIMD 软件光栅化器与 LWG3 WebGPU 二进制命令流编码器。"
+description = "Pure-Lin 3D scene graph, glTF skinning, BVH picking, 2x2-quad SIMD software rasterizer, LWG3 WebGPU wire encoder, KTX2 metadata decoder, and frame profiler HUD."
+description_zh = "纯 Lin 3D 场景图、glTF 蒙皮、BVH 射线拾取、2x2 Quad SIMD 软件光栅化器、LWG3 WebGPU 命令流编码器、KTX2 容器解析与帧耗时统计 HUD。"
 license = "Apache-2.0"
 
 [dependencies]

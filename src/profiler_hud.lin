@@ -1,0 +1,414 @@
+//! Deterministic frame profiler ring buffer and HUD snapshot formatter for `render3d`.
+//! Tracks named CPU/GPU render pass timings, draw-call / triangle / state-change counters,
+//! and exact nearest-rank P50 / P95 / P99.9 frame-time percentiles (`0 unsafe`, `0 FFI`).
+
+/// Maximum supported ring capacity for `FrameProfiler`.
+pub const MAX_PROFILER_FRAMES: I64 = 4_096
+
+/// Maximum recorded named passes per single frame.
+pub const MAX_PASSES_PER_FRAME: I64 = 128
+
+/// Execution domain for a timed render pass.
+pub enum PassKind {
+	Cpu
+	Gpu
+}
+
+def PassKind: Eq, ToString {
+	pub fun Eq(self, other: PassKind) -> Bool {
+		match self {
+			.Cpu => match other {
+				.Cpu => true
+				_ => false
+			}
+			.Gpu => match other {
+				.Gpu => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Cpu => "CPU"
+			.Gpu => "GPU"
+		}
+	}
+}
+
+/// Timing entry for one named CPU or GPU render pass inside a frame.
+pub struct PassTiming {
+	pub name: String
+	pub kind: PassKind
+	pub durationUs: F64
+}
+
+/// Per-frame draw submission counters.
+pub struct FrameCounters {
+	pub drawCalls: I64
+	pub triangles: I64
+	pub stateChanges: I64
+	pub instances: I64
+}
+
+def FrameCounters {
+	pub fun Zero() -> FrameCounters {
+		FrameCounters{
+			drawCalls: 0
+			triangles: 0
+			stateChanges: 0
+			instances: 0
+		}
+	}
+}
+
+/// Complete timing and counter snapshot for one committed frame.
+pub struct FrameSample {
+	pub frameIndex: U64
+	pub totalFrameUs: F64
+	pub cpuUs: F64
+	pub gpuUs: F64
+	pub counters: FrameCounters
+	pub passes: List[PassTiming]
+}
+
+/// Statistical frame-time percentile summary across buffered frames.
+pub struct FramePercentiles {
+	pub sampleCount: I64
+	pub minUs: F64
+	pub meanUs: F64
+	pub p50Us: F64
+	pub p95Us: F64
+	pub p999Us: F64
+	pub maxUs: F64
+	pub fpsMean: F64
+}
+
+/// Aggregated HUD telemetry snapshot ready for rendering or logging.
+pub struct HudSnapshot {
+	pub hasFrame: Bool
+	pub lastFrame: FrameSample
+	pub percentiles: FramePercentiles
+	pub totalDrawCalls: U64
+	pub totalTriangles: U64
+	pub totalStateChanges: U64
+}
+
+/// Fixed-capacity ring-buffer frame profiler with deterministic percentile calculation.
+pub struct FrameProfiler {
+	capacity: I64
+	frames: List[FrameSample]
+	writePos: I64
+	count: I64
+	totalDrawCalls: U64
+	totalTriangles: U64
+	totalStateChanges: U64
+	curActive: Bool
+	curFrameIndex: U64
+	curCpuUs: F64
+	curGpuUs: F64
+	curCounters: FrameCounters
+	curPasses: List[PassTiming]
+}
+
+@NoGC
+@Inline
+fun IsFiniteNonNeg(v: F64) -> Bool {
+	v == v && v >= 0.0 && v < 1e18
+}
+
+fun EmptyFrameSample() -> FrameSample {
+	FrameSample{
+		frameIndex: 0u64
+		totalFrameUs: 0.0
+		cpuUs: 0.0
+		gpuUs: 0.0
+		counters: FrameCounters.Zero()
+		passes: []
+	}
+}
+
+/// Insertion-sorts `vals` ascending in place (ideal for small-to-medium frame rings, `0` allocs).
+fun SortF64InPlace(vals: List[F64]) {
+	let n = vals.Len()
+	var i: I64 = 1
+	for i < n {
+		let key = vals[i]
+		var j = i - 1
+		for j >= 0 && vals[j] > key {
+			vals[j + 1] = vals[j]
+			j -= 1
+		}
+		vals[j + 1] = key
+		i += 1
+	}
+}
+
+/// Computes exact nearest-rank percentile (`p` in `0.0..=1.0`) on a non-empty sorted slice.
+@NoGC
+@Inline
+fun NearestRankSorted(sorted: Slice[F64], p: F64) -> F64 {
+	let n = sorted.Len()
+	if n == 0 {
+		return 0.0
+	}
+	let rankF = p * n as F64
+	var rank = rankF as I64
+	if rank as F64 < rankF {
+		rank += 1
+	}
+	if rank < 1 {
+		rank = 1
+	}
+	if rank > n {
+		rank = n
+	}
+	sorted[rank - 1]
+}
+
+def FrameProfiler {
+	/// Creates a ring-buffered frame profiler holding up to `capacity` frames (`1..=4096`).
+	pub fun New(capacity: I64) -> FrameProfiler ! Render3dError {
+		if capacity < 1 || capacity > MAX_PROFILER_FRAMES {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: capacity must be in 1..=4096"))
+		}
+		let slots: List[FrameSample] = List[FrameSample].WithCapacity(capacity)
+		var i: I64 = 0
+		for i < capacity {
+			slots.Push(EmptyFrameSample())
+			i += 1
+		}
+		.Ok(FrameProfiler{
+			capacity: capacity
+			frames: slots
+			writePos: 0
+			count: 0
+			totalDrawCalls: 0u64
+			totalTriangles: 0u64
+			totalStateChanges: 0u64
+			curActive: false
+			curFrameIndex: 0u64
+			curCpuUs: 0.0
+			curGpuUs: 0.0
+			curCounters: FrameCounters.Zero()
+			curPasses: []
+		})
+	}
+
+	/// Clears all buffered frames and cumulative counters.
+	pub fun Reset(var self) {
+		self.writePos = 0
+		self.count = 0
+		self.totalDrawCalls = 0u64
+		self.totalTriangles = 0u64
+		self.totalStateChanges = 0u64
+		self.curActive = false
+		self.curPasses.Clear()
+		self.curCounters = FrameCounters.Zero()
+	}
+
+	pub fun Len(self) -> I64 {
+		self.count
+	}
+
+	pub fun Capacity(self) -> I64 {
+		self.capacity
+	}
+
+	/// Starts collecting pass timings and counters for `frameIndex`.
+	pub fun BeginFrame(var self, frameIndex: U64) {
+		self.curActive = true
+		self.curFrameIndex = frameIndex
+		self.curCpuUs = 0.0
+		self.curGpuUs = 0.0
+		self.curCounters = FrameCounters.Zero()
+		self.curPasses = []
+	}
+
+	/// Records a named CPU or GPU pass duration in microseconds into the active frame.
+	pub fun RecordPass(var self, name: String, kind: PassKind, durationUs: F64) -> Unit ! Render3dError {
+		if !self.curActive {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: RecordPass called outside BeginFrame"))
+		}
+		if !IsFiniteNonNeg(durationUs) {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: pass durationUs must be finite and >= 0"))
+		}
+		if self.curPasses.Len() >= MAX_PASSES_PER_FRAME {
+			return .Err(Render3dError.New(.LimitExceeded, "profiler: exceeded MAX_PASSES_PER_FRAME"))
+		}
+		match kind {
+			.Cpu => {
+				self.curCpuUs += durationUs
+			}
+			.Gpu => {
+				self.curGpuUs += durationUs
+			}
+		}
+		self.curPasses.Push(PassTiming{ name: name; kind: kind; durationUs: durationUs })
+		.Ok(.())
+	}
+
+	/// Adds draw-call, triangle, state-change, and instance counts to the active frame.
+	pub fun RecordCounters(
+		var self,
+		drawCalls: I64,
+		triangles: I64,
+		stateChanges: I64,
+		instances: I64,
+	) -> Unit ! Render3dError {
+		if !self.curActive {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: RecordCounters called outside BeginFrame"))
+		}
+		if drawCalls < 0 || triangles < 0 || stateChanges < 0 || instances < 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: frame counters must be >= 0"))
+		}
+		self.curCounters.drawCalls += drawCalls
+		self.curCounters.triangles += triangles
+		self.curCounters.stateChanges += stateChanges
+		self.curCounters.instances += instances
+		.Ok(.())
+	}
+
+	/// Commits the active frame with wall-clock `totalFrameUs` into the ring buffer.
+	pub fun EndFrame(var self, totalFrameUs: F64) -> Unit ! Render3dError {
+		if !self.curActive {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: EndFrame called without BeginFrame"))
+		}
+		if !IsFiniteNonNeg(totalFrameUs) {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: totalFrameUs must be finite and >= 0"))
+		}
+		let sample = FrameSample{
+			frameIndex: self.curFrameIndex
+			totalFrameUs: totalFrameUs
+			cpuUs: self.curCpuUs
+			gpuUs: self.curGpuUs
+			counters: self.curCounters
+			passes: self.curPasses
+		}
+		self.curActive = false
+		self.curPasses = []
+		self.CommitSample(sample)
+		.Ok(.())
+	}
+
+	/// Validates and pushes a complete `FrameSample` directly into the ring buffer.
+	pub fun PushFrame(var self, sample: FrameSample) -> Unit ! Render3dError {
+		if !IsFiniteNonNeg(sample.totalFrameUs) || !IsFiniteNonNeg(sample.cpuUs) || !IsFiniteNonNeg(sample.gpuUs) {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: sample timings must be finite and >= 0"))
+		}
+		if sample.counters.drawCalls < 0 || sample.counters.triangles < 0 ||
+				sample.counters.stateChanges < 0 || sample.counters.instances < 0 {
+			return .Err(Render3dError.New(.InvalidArgument, "profiler: sample counters must be >= 0"))
+		}
+		self.CommitSample(sample)
+		.Ok(.())
+	}
+
+	fun CommitSample(var self, sample: FrameSample) {
+		self.frames[self.writePos] = sample
+		self.writePos = (self.writePos + 1) % self.capacity
+		if self.count < self.capacity {
+			self.count += 1
+		}
+		self.totalDrawCalls += sample.counters.drawCalls as U64
+		self.totalTriangles += sample.counters.triangles as U64
+		self.totalStateChanges += sample.counters.stateChanges as U64
+	}
+
+	/// Computes exact P50, P95, P99.9, min, mean, max, and mean FPS using caller-owned `scratch`
+	/// (`0` steady-state allocations after warm-up).
+	pub fun ComputePercentilesInto(self, var scratch: List[F64]) -> FramePercentiles {
+		scratch.Clear()
+		if self.count == 0 {
+			return FramePercentiles{
+				sampleCount: 0
+				minUs: 0.0
+				meanUs: 0.0
+				p50Us: 0.0
+				p95Us: 0.0
+				p999Us: 0.0
+				maxUs: 0.0
+				fpsMean: 0.0
+			}
+		}
+		scratch.Reserve(self.count)
+		var sum: F64 = 0.0
+		var i: I64 = 0
+		for i < self.count {
+			let v = self.frames[i].totalFrameUs
+			scratch.Push(v)
+			sum += v
+			i += 1
+		}
+		SortF64InPlace(scratch)
+		let sl = scratch.AsSlice()
+		let meanUs = sum / self.count as F64
+		let fpsMean = if meanUs > 1e-6 {
+			1_000_000.0 / meanUs
+		} else {
+			0.0
+		}
+		FramePercentiles{
+			sampleCount: self.count
+			minUs: sl[0]
+			meanUs: meanUs
+			p50Us: NearestRankSorted(sl, 0.50)
+			p95Us: NearestRankSorted(sl, 0.95)
+			p999Us: NearestRankSorted(sl, 0.999)
+			maxUs: sl[self.count - 1]
+			fpsMean: fpsMean
+		}
+	}
+
+	/// Captures an immutable `HudSnapshot` of the latest frame and rolling percentile stats.
+	pub fun Snapshot(self) -> HudSnapshot {
+		var scratch: List[F64] = List[F64].WithCapacity(self.count)
+		let pct = self.ComputePercentilesInto(var scratch)
+		if self.count == 0 {
+			return HudSnapshot{
+				hasFrame: false
+				lastFrame: EmptyFrameSample()
+				percentiles: pct
+				totalDrawCalls: self.totalDrawCalls
+				totalTriangles: self.totalTriangles
+				totalStateChanges: self.totalStateChanges
+			}
+		}
+		let lastIdx = (self.writePos - 1 + self.capacity) % self.capacity
+		HudSnapshot{
+			hasFrame: true
+			lastFrame: self.frames[lastIdx]
+			percentiles: pct
+			totalDrawCalls: self.totalDrawCalls
+			totalTriangles: self.totalTriangles
+			totalStateChanges: self.totalStateChanges
+		}
+	}
+}
+
+fun FormatTenths(val: F64) -> String {
+	let scaled = (val * 10.0 + 0.5) as I64
+	let whole = scaled / 10
+	let frac = scaled % 10
+	whole.ToString() + "." + frac.ToString()
+}
+
+/// Formats a `HudSnapshot` into a compact, deterministic multi-line HUD overlay text block.
+pub fun FormatHudText(snap: HudSnapshot) -> String {
+	if !snap.hasFrame {
+		return "HUD: no frames recorded"
+	}
+	let p = snap.percentiles
+	let f = snap.lastFrame
+	var out = "HUD frame=#" + f.frameIndex.ToString() + " fps=" + FormatTenths(p.fpsMean) + " p50=" +
+		FormatTenths(p.p50Us / 1000.0) + "ms" + " p95=" + FormatTenths(p.p95Us / 1000.0) + "ms" +
+		" p99.9=" + FormatTenths(p.p999Us / 1000.0) + "ms\n"
+	out = out + "draws=" + f.counters.drawCalls.ToString() + " tris=" +
+		f.counters.triangles.ToString() + " states=" + f.counters.stateChanges.ToString() +
+		" cpu=" + FormatTenths(f.cpuUs / 1000.0) + "ms" + " gpu=" + FormatTenths(f.gpuUs / 1000.0) +
+		"ms"
+	for pass in f.passes {
+		out = out + "\n  [" + pass.kind.ToString() + "] " + pass.name + ": " + FormatTenths(pass.durationUs / 1000.0) + "ms"
+	}
+	out
+}

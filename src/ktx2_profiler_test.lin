@@ -1,0 +1,259 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBytePattern(len: I64, seed: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push((seed as I64 + i * 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestKtx2RoundTripBc7Etc2AstcRgbaAndDfd(t: ^testing.Test) {
+	// Verify format metadata table for BC7, ETC2, ASTC 4x4/8x8, RGBA8, BasisUniversal.
+	let bc7 = InspectKtx2Format(146u32)
+	t.Assert(
+		bc7.formatClass == .Bc7Srgb && bc7.isCompressed && bc7.isSrgb &&
+			bc7.blockWidth == 4u32 && bc7.bytesPerBlock == 16u32,
+		"BC7 sRGB",
+	)
+	let etc2 = InspectKtx2Format(151u32)
+	t.Assert(etc2.formatClass == .Etc2Rgba8Unorm && etc2.isCompressed && !etc2.isSrgb, "ETC2 UNORM")
+	let astc = InspectKtx2Format(172u32)
+	t.Assert(astc.formatClass == .Astc8x8Srgb && astc.blockWidth == 8u32 && astc.blockHeight == 8u32, "ASTC 8x8 sRGB")
+	let rgba = InspectKtx2Format(37u32)
+	t.Assert(rgba.formatClass == .Rgba8Unorm && !rgba.isCompressed && rgba.bytesPerBlock == 4u32, "RGBA8 UNORM")
+
+	// Build a 2-mip Zstd-supercompressed BC7 KTX2 container with Basic DFD.
+	let mip0 = MakeBytePattern(64, 0x11u8)
+	let mip1 = MakeBytePattern(16, 0x42u8)
+	let dfd = Ktx2BasicDfd{
+		colorModel: 134u8
+		colorPrimaries: 1u8
+		transferFunction: 2u8
+		flags: 0u8
+		texelBlockWidth: 4u8
+		texelBlockHeight: 4u8
+		texelBlockDepth: 1u8
+		bytesPlane0: 16u8
+		sampleCount: 0
+	}
+	let wire = match EncodeKtx2Container(146u32, 1u32, 16u32, 16u32, .Zstd, [mip0, mip1], [256u64, 64u64], .Some(dfd)) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeKtx2Container failed: " + e.ToString())
+			return
+		}
+	}
+	let parsed = match ParseKtx2(wire.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseKtx2 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(parsed.header.pixelWidth, 16u32, "width")
+	t.Equal(parsed.header.pixelHeight, 16u32, "height")
+	t.Equal(parsed.levels.Len(), 2, "2 mip levels")
+	t.Assert(parsed.supercompression == .Zstd, "Zstd supercompression")
+	t.Assert(parsed.format.formatClass == .Bc7Srgb, "BC7 sRGB format")
+	match parsed.dfd {
+		.Some(d) => {
+			t.Equal(d.colorModel, 134u8, "DFD colorModel")
+			t.Equal(d.texelBlockWidth, 4u8, "DFD blockWidth")
+			t.Equal(d.bytesPlane0, 16u8, "DFD bytesPlane0")
+		}
+		.None => t.Fail("expected decoded Basic DFD")
+	}
+
+	let s0 = match Ktx2LevelSlice(wire.AsSlice(), parsed.levels[0]) {
+		.Ok(sl) => sl
+		.Err(e) => {
+			t.Fail("Ktx2LevelSlice 0 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(s0.Len(), 64, "level 0 payload len")
+	t.Equal(s0[0], 0x11u8, "level 0 first byte")
+}
+
+@Test
+fun TestKtx2MalformedAndOverflowRejection(t: ^testing.Test) {
+	// Truncated header
+	let tiny: List[U8] = [0xABu8, 0x4Bu8, 0x54u8]
+	match ParseKtx2(tiny.AsSlice()) {
+		.Ok(_) => t.Fail("expected TextureDecode on truncated input")
+		.Err(e) => t.Assert(e.kind == .TextureDecode, "truncated -> TextureDecode")
+	}
+
+	// Bad magic
+	let valid = match EncodeKtx2Container(37u32, 1u32, 4u32, 4u32, .None, [MakeBytePattern(64, 1u8)], [64u64], .None) {
+		.Ok(b) => b
+		.Err(_) => panic "encode failed"
+	}
+	let badMagic = List[U8].WithCapacity(valid.Len())
+	badMagic.AppendSlice(valid.AsSlice())
+	badMagic[0] = 0x00u8
+	match ParseKtx2(badMagic.AsSlice()) {
+		.Ok(_) => t.Fail("expected TextureDecode on bad magic")
+		.Err(e) => t.Assert(e.kind == .TextureDecode, "bad magic -> TextureDecode")
+	}
+
+	// Uncompressed byteLength != uncompressedByteLength mismatch
+	let badUncomp = List[U8].WithCapacity(valid.Len())
+	badUncomp.AppendSlice(valid.AsSlice())
+	// Level 0 uncompressedByteLength starts at offset 80 + 16 = 96
+	badUncomp[96] = 0x99u8
+	match ParseKtx2(badUncomp.AsSlice()) {
+		.Ok(_) => t.Fail("expected TextureDecode on uncompressed mismatch")
+		.Err(e) => t.Assert(e.kind == .TextureDecode, "uncompressed mismatch")
+	}
+
+	// Level offset u64 overflow / out-of-bounds
+	let oob = List[U8].WithCapacity(valid.Len())
+	oob.AppendSlice(valid.AsSlice())
+	oob[87] = 0xFFu8
+	match ParseKtx2(oob.AsSlice()) {
+		.Ok(_) => t.Fail("expected OutOfBounds on u64 overflow offset")
+		.Err(e) => t.Assert(e.kind == .OutOfBounds, "u64 overflow -> OutOfBounds")
+	}
+
+	// Max dimension limit exceeded
+	match ParseKtx2WithLimits(valid.AsSlice(), Ktx2Limits{ maxDim: 2u32 }) {
+		.Ok(_) => t.Fail("expected LimitExceeded on maxDim=2")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "maxDim -> LimitExceeded")
+	}
+}
+
+@Test
+fun TestProfilerHudPercentilesRingWrapAndFaults(t: ^testing.Test) {
+	match FrameProfiler.New(0) {
+		.Ok(_) => t.Fail("expected InvalidArgument for capacity=0")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "cap=0 rejected")
+	}
+
+	var prof = match FrameProfiler.New(100) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("FrameProfiler.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Reject RecordPass outside BeginFrame and negative/NaN durations.
+	match prof.RecordPass("shadow", .Gpu, 100.0) {
+		.Ok(_) => t.Fail("expected error outside BeginFrame")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "outside BeginFrame")
+	}
+
+	// Push 120 frames (wraps 100-slot ring) with deterministic 1000..100000 us pattern.
+	var i: I64 = 1
+	for i <= 120 {
+		prof.BeginFrame(i as U64)
+		let frameUs = ((i - 20) * 1000) as F64
+		let safeUs = if frameUs > 0.0 { frameUs } else { 500.0 }
+		match prof.RecordPass("cull", .Cpu, safeUs * 0.3) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match prof.RecordPass("shade", .Gpu, safeUs * 0.7) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match prof.RecordCounters(12, 4800, 5, 2) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		match prof.EndFrame(safeUs) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+		i += 1
+	}
+
+	// Last 100 frames are 1000, 2000, ..., 100000 us.
+	t.Equal(prof.Len(), 100, "ring capped at 100")
+	var scratch: List[F64] = []
+	let pct = prof.ComputePercentilesInto(var scratch)
+	t.Equal(pct.sampleCount, 100, "100 samples")
+	t.Assert(pct.minUs == 1000.0, "min == 1000 us")
+	t.Assert(pct.p50Us == 50000.0, "p50 == 50000 us")
+	t.Assert(pct.p95Us == 95000.0, "p95 == 95000 us")
+	t.Assert(pct.p999Us == 100000.0, "p99.9 == 100000 us")
+	t.Assert(pct.maxUs == 100000.0, "max == 100000 us")
+
+	let snap = prof.Snapshot()
+	t.Assert(snap.hasFrame, "hasFrame true")
+	t.Equal(snap.lastFrame.frameIndex, 120u64, "last frame #120")
+	t.Equal(snap.totalDrawCalls, 120u64 * 12u64, "cumulative draw calls")
+	let hud = FormatHudText(snap)
+	t.Assert(
+		hud.Contains("frame=#120") && hud.Contains("p50=50.0ms") && hud.Contains("[GPU] shade"),
+		"HUD text formatted",
+	)
+
+	// Reject negative duration / negative counter.
+	prof.BeginFrame(121u64)
+	match prof.RecordPass("bad", .Cpu, -1.0) {
+		.Ok(_) => t.Fail("expected error for negative duration")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "negative duration rejected")
+	}
+	match prof.RecordCounters(-1, 0, 0, 0) {
+		.Ok(_) => t.Fail("expected error for negative counter")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "negative counter rejected")
+	}
+}
+
+@Test
+fun TestKtx2AndProfilerConcurrentRaceFree(t: ^testing.Test) {
+	let wire = match EncodeKtx2Container(145u32, 1u32, 32u32, 32u32, .None, [MakeBytePattern(1024, 9u8)], [1024u64], .None) {
+		.Ok(b) => b
+		.Err(_) => panic "encode failed"
+	}
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let shared = wire
+		tasks.Push(spawn {
+			var prof = match FrameProfiler.New(64) {
+				.Ok(p) => p
+				.Err(_) => return 0
+			}
+			var scratch: List[F64] = []
+			var ok = true
+			var i: I64 = 0
+			for i < 100 {
+				match ParseKtx2(shared.AsSlice()) {
+					.Ok(c) => {
+						if c.levels.Len() != 1 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				prof.BeginFrame(i as U64)
+				_ = prof.RecordPass("ktx2", .Cpu, 120.0 + i as F64)
+				_ = prof.RecordCounters(1, 2, 1, 1)
+				_ = prof.EndFrame(150.0 + i as F64)
+				let pct = prof.ComputePercentilesInto(var scratch)
+				if pct.sampleCount == 0 {
+					ok = false
+				}
+				i += 1
+			}
+			if ok { 1 } else { 0 }
+		})
+		w += 1
+	}
+	var passed: I64 = 0
+	for tk in tasks {
+		passed += tk.Join()
+	}
+	t.Equal(passed, 4, "all 4 concurrent KTX2+Profiler workers succeeded")
+}

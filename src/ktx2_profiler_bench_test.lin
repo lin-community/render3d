@@ -1,0 +1,81 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchParseKtx2Bc7WithDfd(b: ^testing.Bench) {
+	let mip0 = MakeBytePattern(256, 0x10u8)
+	let mip1 = MakeBytePattern(64, 0x20u8)
+	let mip2 = MakeBytePattern(16, 0x30u8)
+	let dfd = Ktx2BasicDfd{
+		colorModel: 134u8
+		colorPrimaries: 1u8
+		transferFunction: 2u8
+		flags: 0u8
+		texelBlockWidth: 4u8
+		texelBlockHeight: 4u8
+		texelBlockDepth: 1u8
+		bytesPlane0: 16u8
+		sampleCount: 0
+	}
+	let wire = match EncodeKtx2Container(146u32, 1u32, 32u32, 32u32, .Zstd, [mip0, mip1, mip2], [1024u64, 256u64, 64u64], .Some(dfd)) {
+		.Ok(bytes) => bytes
+		.Err(_) => panic "ktx2 bench setup failed"
+	}
+	let sl = wire.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		match ParseKtx2(sl) {
+			.Ok(c) => b.Keep(c.levels.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchParseKtx2HeaderOnly(b: ^testing.Bench) {
+	let wire = match EncodeKtx2Container(37u32, 1u32, 16u32, 16u32, .None, [MakeBytePattern(1024, 1u8)], [1024u64], .None) {
+		.Ok(bytes) => bytes
+		.Err(_) => panic "ktx2 header setup failed"
+	}
+	let sl = wire.AsSlice()
+	b.SetBytes(80)
+	b.Iter { =>
+		match ParseKtx2Header(sl) {
+			.Ok(h) => b.Keep(h.pixelWidth)
+			.Err(_) => b.Keep(0u32)
+		}
+	}
+}
+
+@Bench
+fun BenchProfilerPercentiles120Frames(b: ^testing.Bench) {
+	var prof = match FrameProfiler.New(120) {
+		.Ok(p) => p
+		.Err(_) => panic "profiler setup failed"
+	}
+	var i: I64 = 0
+	for i < 120 {
+		let v = (8000 + i * 73 % 120 * 100) as F64
+		_ = prof.PushFrame(FrameSample{
+			frameIndex: i as U64
+			totalFrameUs: v
+			cpuUs: v * 0.4
+			gpuUs: v * 0.6
+			counters: FrameCounters{
+				drawCalls: 42
+				triangles: 12000
+				stateChanges: 14
+				instances: 8
+			}
+			passes: []
+		})
+		i += 1
+	}
+	let scratchBox = box List[F64].WithCapacity(120)
+	_ = prof.ComputePercentilesInto(var *scratchBox)
+	b.Iter { =>
+		let pct = prof.ComputePercentilesInto(var *scratchBox)
+		b.Keep(pct.p999Us)
+	}
+}

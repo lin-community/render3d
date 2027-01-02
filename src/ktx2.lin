@@ -1,0 +1,565 @@
+//! Pure-Lin Khronos KTX2 container metadata decoder & validator (`0 unsafe`, `0 FFI`, `0` external deps).
+//!
+//! Parses the 80-byte KTX2 header, 24-byte mip level index table, `SupercompressionScheme`,
+//! Khronos Basic Data Format Descriptor (DFD), and BC7/ETC2/ASTC/RGBA format metadata with
+//! strict overflow and bounds validation.
+
+/// Exact 80-byte KTX2 header length in bytes.
+pub const KTX2_HEADER_BYTES: I64 = 80
+
+/// Size of a single KTX2 level index entry in bytes (`3 * U64`).
+pub const KTX2_LEVEL_INDEX_BYTES: I64 = 24
+
+/// KTX2 supercompression scheme identifiers (Khronos KTX2 Specification Section 3.1).
+pub enum Ktx2Supercompression {
+	None
+	BasisLz
+	Zstd
+	Zlib
+	Unknown(U32)
+}
+
+def Ktx2Supercompression: Eq, ToString {
+	pub fun Eq(self, other: Ktx2Supercompression) -> Bool {
+		self.ToU32() == other.ToU32()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.None => "None"
+			.BasisLz => "BasisLZ"
+			.Zstd => "Zstandard"
+			.Zlib => "ZLIB"
+			.Unknown(_) => "Unknown"
+		}
+	}
+}
+
+def Ktx2Supercompression {
+	@NoGC
+	pub fun FromU32(v: U32) -> Ktx2Supercompression {
+		if v == 0u32 {
+			return .None
+		}
+		if v == 1u32 {
+			return .BasisLz
+		}
+		if v == 2u32 {
+			return .Zstd
+		}
+		if v == 3u32 {
+			return .Zlib
+		}
+		.Unknown(v)
+	}
+
+	@NoGC
+	pub fun ToU32(self) -> U32 {
+		match self {
+			.None => 0u32
+			.BasisLz => 1u32
+			.Zstd => 2u32
+			.Zlib => 3u32
+			.Unknown(v) => v
+		}
+	}
+}
+
+/// High-level GPU texture format classification for KTX2 `vkFormat` values.
+pub enum Ktx2FormatClass {
+	BasisUniversal
+	Rgba8Unorm
+	Rgba8Srgb
+	Rgba16Sfloat
+	Bc7Unorm
+	Bc7Srgb
+	Etc2Rgba8Unorm
+	Etc2Rgba8Srgb
+	Astc4x4Unorm
+	Astc4x4Srgb
+	Astc8x8Unorm
+	Astc8x8Srgb
+	Other
+}
+
+def Ktx2FormatClass: Eq, ToString {
+	pub fun Eq(self, other: Ktx2FormatClass) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.BasisUniversal => "BasisUniversal"
+			.Rgba8Unorm => "RGBA8_UNORM"
+			.Rgba8Srgb => "RGBA8_SRGB"
+			.Rgba16Sfloat => "RGBA16_SFLOAT"
+			.Bc7Unorm => "BC7_UNORM_BLOCK"
+			.Bc7Srgb => "BC7_SRGB_BLOCK"
+			.Etc2Rgba8Unorm => "ETC2_R8G8B8A8_UNORM_BLOCK"
+			.Etc2Rgba8Srgb => "ETC2_R8G8B8A8_SRGB_BLOCK"
+			.Astc4x4Unorm => "ASTC_4x4_UNORM_BLOCK"
+			.Astc4x4Srgb => "ASTC_4x4_SRGB_BLOCK"
+			.Astc8x8Unorm => "ASTC_8x8_UNORM_BLOCK"
+			.Astc8x8Srgb => "ASTC_8x8_SRGB_BLOCK"
+			.Other => "Other"
+		}
+	}
+}
+
+/// Format geometry and compression traits resolved from a Vulkan `vkFormat` enum value.
+pub struct Ktx2FormatInfo {
+	pub vkFormat: U32
+	pub formatClass: Ktx2FormatClass
+	pub blockWidth: U32
+	pub blockHeight: U32
+	pub bytesPerBlock: U32
+	pub isCompressed: Bool
+	pub isSrgb: Bool
+}
+
+@NoGC
+@Inline
+fun MakeKtx2FormatInfo(
+	vkFormat: U32,
+	formatClass: Ktx2FormatClass,
+	bw: U32,
+	bh: U32,
+	bpb: U32,
+	compressed: Bool,
+	srgb: Bool,
+) -> Ktx2FormatInfo {
+	Ktx2FormatInfo{
+		vkFormat: vkFormat
+		formatClass: formatClass
+		blockWidth: bw
+		blockHeight: bh
+		bytesPerBlock: bpb
+		isCompressed: compressed
+		isSrgb: srgb
+	}
+}
+
+/// Resolves block dimensions and compression traits for standard KTX2 `vkFormat` values.
+@NoGC
+pub fun InspectKtx2Format(vkFormat: U32) -> Ktx2FormatInfo {
+	if vkFormat == 0u32 {
+		return MakeKtx2FormatInfo(0u32, .BasisUniversal, 4u32, 4u32, 16u32, true, false)
+	}
+	if vkFormat == 37u32 {
+		return MakeKtx2FormatInfo(37u32, .Rgba8Unorm, 1u32, 1u32, 4u32, false, false)
+	}
+	if vkFormat == 43u32 {
+		return MakeKtx2FormatInfo(43u32, .Rgba8Srgb, 1u32, 1u32, 4u32, false, true)
+	}
+	if vkFormat == 97u32 {
+		return MakeKtx2FormatInfo(97u32, .Rgba16Sfloat, 1u32, 1u32, 8u32, false, false)
+	}
+	if vkFormat == 145u32 {
+		return MakeKtx2FormatInfo(145u32, .Bc7Unorm, 4u32, 4u32, 16u32, true, false)
+	}
+	if vkFormat == 146u32 {
+		return MakeKtx2FormatInfo(146u32, .Bc7Srgb, 4u32, 4u32, 16u32, true, true)
+	}
+	if vkFormat == 151u32 {
+		return MakeKtx2FormatInfo(151u32, .Etc2Rgba8Unorm, 4u32, 4u32, 16u32, true, false)
+	}
+	if vkFormat == 152u32 {
+		return MakeKtx2FormatInfo(152u32, .Etc2Rgba8Srgb, 4u32, 4u32, 16u32, true, true)
+	}
+	if vkFormat == 157u32 {
+		return MakeKtx2FormatInfo(157u32, .Astc4x4Unorm, 4u32, 4u32, 16u32, true, false)
+	}
+	if vkFormat == 158u32 {
+		return MakeKtx2FormatInfo(158u32, .Astc4x4Srgb, 4u32, 4u32, 16u32, true, true)
+	}
+	if vkFormat == 171u32 {
+		return MakeKtx2FormatInfo(171u32, .Astc8x8Unorm, 8u32, 8u32, 16u32, true, false)
+	}
+	if vkFormat == 172u32 {
+		return MakeKtx2FormatInfo(172u32, .Astc8x8Srgb, 8u32, 8u32, 16u32, true, true)
+	}
+	MakeKtx2FormatInfo(vkFormat, .Other, 1u32, 1u32, 0u32, false, false)
+}
+
+/// Decoded 80-byte KTX2 file header.
+pub struct Ktx2Header {
+	pub vkFormat: U32
+	pub typeSize: U32
+	pub pixelWidth: U32
+	pub pixelHeight: U32
+	pub pixelDepth: U32
+	pub layerCount: U32
+	pub faceCount: U32
+	pub levelCount: U32
+	pub supercompressionScheme: U32
+	pub dfdByteOffset: U32
+	pub dfdByteLength: U32
+	pub kvdByteOffset: U32
+	pub kvdByteLength: U32
+	pub sgdByteOffset: U64
+	pub sgdByteLength: U64
+}
+
+/// Single mipmap level entry from the KTX2 Level Index table.
+pub struct Ktx2LevelIndex {
+	pub byteOffset: U64
+	pub byteLength: U64
+	pub uncompressedByteLength: U64
+}
+
+/// Decoded Khronos Basic Data Format Descriptor (DFD) block (`descriptorType == 0`).
+pub struct Ktx2BasicDfd {
+	pub colorModel: U8
+	pub colorPrimaries: U8
+	pub transferFunction: U8
+	pub flags: U8
+	pub texelBlockWidth: U8
+	pub texelBlockHeight: U8
+	pub texelBlockDepth: U8
+	pub bytesPlane0: U8
+	pub sampleCount: I64
+}
+
+/// Resource limits enforced by `ParseKtx2WithLimits`.
+pub struct Ktx2Limits {
+	pub maxDim: U32 = 16_384u32
+	pub maxLevels: U32 = 16u32
+	pub maxLayers: U32 = 2_048u32
+	pub maxFileBytes: I64 = 268_435_456
+}
+
+def Ktx2Limits {
+	pub fun Default() -> Ktx2Limits {
+		Ktx2Limits{}
+	}
+}
+
+/// Fully validated KTX2 container metadata with zero-copy level indices.
+pub struct Ktx2Container {
+	pub header: Ktx2Header
+	pub format: Ktx2FormatInfo
+	pub supercompression: Ktx2Supercompression
+	pub levels: List[Ktx2LevelIndex]
+	pub dfd: Option[Ktx2BasicDfd]
+}
+
+@NoGC
+@Inline
+fun ReadKtxU32LE(b: Slice[U8], off: I64) -> U32 {
+	(b[off] as U32) | ((b[off + 1] as U32) << 8u32) | ((b[off + 2] as U32) << 16u32) | ((b[off + 3] as U32) << 24u32)
+}
+
+@NoGC
+@Inline
+fun ReadKtxU64LE(b: Slice[U8], off: I64) -> U64 {
+	let lo = ReadKtxU32LE(b, off) as U64
+	let hi = ReadKtxU32LE(b, off + 4) as U64
+	lo | (hi << 32u64)
+}
+
+fun AppendKtxU32LE(dst: List[U8], v: U32) {
+	dst.Push((v & 0xFFu32) as U8)
+	dst.Push(((v >> 8u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 16u32) & 0xFFu32) as U8)
+	dst.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
+fun AppendKtxU64LE(dst: List[U8], v: U64) {
+	AppendKtxU32LE(dst, (v & 0xFFFFFFFFu64) as U32)
+	AppendKtxU32LE(dst, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+}
+
+@NoGC
+fun HasKtx2Magic(b: Slice[U8]) -> Bool {
+	b.Len() >= 12 && b[0] == 0xABu8 && b[1] == 0x4Bu8 && b[2] == 0x54u8 && b[3] == 0x58u8 &&
+		b[4] == 0x20u8 && b[5] == 0x32u8 && b[6] == 0x30u8 && b[7] == 0xBBu8 && b[8] == 0x0Du8 &&
+		b[9] == 0x0Au8 && b[10] == 0x1Au8 && b[11] == 0x0Au8
+}
+
+@NoGC
+fun CheckU64Range(totalLen: I64, off: U64, len: U64) -> Bool {
+	if totalLen < 0 {
+		return false
+	}
+	let totalU = totalLen as U64
+	if off > totalU || len > totalU {
+		return false
+	}
+	len <= totalU - off
+}
+
+/// Parses and validates the 80-byte KTX2 header from `data`.
+@NoGC
+pub fun ParseKtx2Header(data: Slice[U8]) -> Ktx2Header ! Render3dError {
+	if data.Len() < KTX2_HEADER_BYTES {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: input shorter than 80-byte header"))
+	}
+	if !HasKtx2Magic(data) {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: invalid 12-byte KTX2 identifier magic"))
+	}
+	let hdr = Ktx2Header{
+		vkFormat: ReadKtxU32LE(data, 12)
+		typeSize: ReadKtxU32LE(data, 16)
+		pixelWidth: ReadKtxU32LE(data, 20)
+		pixelHeight: ReadKtxU32LE(data, 24)
+		pixelDepth: ReadKtxU32LE(data, 28)
+		layerCount: ReadKtxU32LE(data, 32)
+		faceCount: ReadKtxU32LE(data, 36)
+		levelCount: ReadKtxU32LE(data, 40)
+		supercompressionScheme: ReadKtxU32LE(data, 44)
+		dfdByteOffset: ReadKtxU32LE(data, 48)
+		dfdByteLength: ReadKtxU32LE(data, 52)
+		kvdByteOffset: ReadKtxU32LE(data, 56)
+		kvdByteLength: ReadKtxU32LE(data, 60)
+		sgdByteOffset: ReadKtxU64LE(data, 64)
+		sgdByteLength: ReadKtxU64LE(data, 72)
+	}
+	if hdr.pixelWidth == 0u32 {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: pixelWidth must be > 0"))
+	}
+	if hdr.faceCount != 1u32 && hdr.faceCount != 6u32 {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: faceCount must be 1 or 6"))
+	}
+	if hdr.typeSize == 0u32 || hdr.typeSize > 16u32 {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: typeSize out of valid range 1..=16"))
+	}
+	.Ok(hdr)
+}
+
+fun ParseKtx2BasicDfdBlock(data: Slice[U8], off: I64, len: I64) -> Ktx2BasicDfd ! Render3dError {
+	// Total DFD section starts with 4-byte totalSize followed by at least one 24-byte Basic DFD header.
+	if len < 28 {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: DFD section too short for basic descriptor"))
+	}
+	let totalSize = ReadKtxU32LE(data, off) as I64
+	if totalSize != len {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: DFD totalSize mismatches dfdByteLength"))
+	}
+	let b0 = ReadKtxU32LE(data, off + 4)
+	let b1 = ReadKtxU32LE(data, off + 8)
+	let vendorId = b0 & 0x1FFFFu32
+	let descType = (b0 >> 17u32) & 0x7FFFu32
+	let descBlockSize = ((b1 >> 16u32) & 0xFFFFu32) as I64
+	if vendorId != 0u32 || descType != 0u32 {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: unsupported non-Khronos basic DFD block"))
+	}
+	if descBlockSize < 24 || descBlockSize > len - 4 || (descBlockSize - 24) % 16 != 0 {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: invalid basic DFD descriptorBlockSize"))
+	}
+	let sampleCount = (descBlockSize - 24) / 16
+	.Ok(Ktx2BasicDfd{
+		colorModel: data[off + 12]
+		colorPrimaries: data[off + 13]
+		transferFunction: data[off + 14]
+		flags: data[off + 15]
+		texelBlockWidth: data[off + 16] + 1u8
+		texelBlockHeight: data[off + 17] + 1u8
+		texelBlockDepth: data[off + 18] + 1u8
+		bytesPlane0: data[off + 20]
+		sampleCount: sampleCount
+	})
+}
+
+/// Parses and validates a KTX2 container using default `Ktx2Limits`.
+pub fun ParseKtx2(data: Slice[U8]) -> Ktx2Container ! Render3dError {
+	ParseKtx2WithLimits(data, Ktx2Limits.Default())
+}
+
+/// Parses and strictly validates a KTX2 container against `limits` (bounds, overflow, DFD, level table).
+pub fun ParseKtx2WithLimits(data: Slice[U8], limits: Ktx2Limits) -> Ktx2Container ! Render3dError {
+	if data.Len() > limits.maxFileBytes {
+		return .Err(Render3dError.New(.LimitExceeded, "ktx2: file exceeds maxFileBytes"))
+	}
+	let hdr = try ParseKtx2Header(data)
+	if hdr.pixelWidth > limits.maxDim || hdr.pixelHeight > limits.maxDim || hdr.pixelDepth > limits.maxDim {
+		return .Err(Render3dError.New(.LimitExceeded, "ktx2: texture dimension exceeds maxDim"))
+	}
+	if hdr.layerCount > limits.maxLayers {
+		return .Err(Render3dError.New(.LimitExceeded, "ktx2: layerCount exceeds maxLayers"))
+	}
+	let effectiveLevels = if hdr.levelCount == 0u32 {
+		1u32
+	} else {
+		hdr.levelCount
+	}
+	if effectiveLevels > limits.maxLevels {
+		return .Err(Render3dError.New(.LimitExceeded, "ktx2: levelCount exceeds maxLevels"))
+	}
+	let indexEnd = KTX2_HEADER_BYTES + effectiveLevels as I64 * KTX2_LEVEL_INDEX_BYTES
+	if indexEnd > data.Len() {
+		return .Err(Render3dError.New(.TextureDecode, "ktx2: truncated mip level index table"))
+	}
+
+	// Validate optional DFD / KVD / SGD spans.
+	var dfdOpt: Option[Ktx2BasicDfd] = .None
+	if hdr.dfdByteLength > 0u32 {
+		if hdr.dfdByteOffset as I64 < indexEnd ||
+				!CheckU64Range(data.Len(), hdr.dfdByteOffset as U64, hdr.dfdByteLength as U64) {
+			return .Err(Render3dError.New(.OutOfBounds, "ktx2: DFD byte range overlaps header/index or exceeds file"))
+		}
+		let parsedDfd = try ParseKtx2BasicDfdBlock(data, hdr.dfdByteOffset as I64, hdr.dfdByteLength as I64)
+		dfdOpt = .Some(parsedDfd)
+	}
+	if hdr.kvdByteLength > 0u32 {
+		if hdr.kvdByteOffset as I64 < indexEnd ||
+				!CheckU64Range(data.Len(), hdr.kvdByteOffset as U64, hdr.kvdByteLength as U64) {
+			return .Err(Render3dError.New(.OutOfBounds, "ktx2: KVD byte range out of bounds"))
+		}
+	}
+	if hdr.sgdByteLength > 0u64 {
+		if hdr.sgdByteOffset < indexEnd as U64 || !CheckU64Range(data.Len(), hdr.sgdByteOffset, hdr.sgdByteLength) {
+			return .Err(Render3dError.New(.OutOfBounds, "ktx2: SGD byte range out of bounds"))
+		}
+	}
+
+	let levels: List[Ktx2LevelIndex] = List[Ktx2LevelIndex].WithCapacity(effectiveLevels as I64)
+	var lv: I64 = 0
+	for lv < effectiveLevels as I64 {
+		let off = KTX2_HEADER_BYTES + lv * KTX2_LEVEL_INDEX_BYTES
+		let entry = Ktx2LevelIndex{
+			byteOffset: ReadKtxU64LE(data, off)
+			byteLength: ReadKtxU64LE(data, off + 8)
+			uncompressedByteLength: ReadKtxU64LE(data, off + 16)
+		}
+		if entry.byteOffset < indexEnd as U64 || !CheckU64Range(data.Len(), entry.byteOffset, entry.byteLength) {
+			return .Err(Render3dError.New(.OutOfBounds, "ktx2: level payload range out of bounds"))
+		}
+		if hdr.supercompressionScheme == 0u32 && entry.uncompressedByteLength != entry.byteLength {
+			return .Err(Render3dError.New(.TextureDecode, "ktx2: uncompressed level byteLength mismatch"))
+		}
+		levels.Push(entry)
+		lv += 1
+	}
+
+	.Ok(Ktx2Container{
+		header: hdr
+		format: InspectKtx2Format(hdr.vkFormat)
+		supercompression: Ktx2Supercompression.FromU32(hdr.supercompressionScheme)
+		levels: levels
+		dfd: dfdOpt
+	})
+}
+
+/// Returns a zero-copy byte slice pointing to a validated KTX2 level's raw payload.
+@NoGC
+pub fun Ktx2LevelSlice(data: Slice[U8], level: Ktx2LevelIndex) -> Slice[U8] ! Render3dError {
+	if !CheckU64Range(data.Len(), level.byteOffset, level.byteLength) {
+		return .Err(Render3dError.New(.OutOfBounds, "ktx2: level slice out of bounds"))
+	}
+	let start = level.byteOffset as I64
+	let end = start + level.byteLength as I64
+	.Ok(data[start..end])
+}
+
+/// Encodes a spec-compliant KTX2 binary container from header parameters, optional Basic DFD,
+/// and per-level payloads (useful for GPU asset pipelines and deterministic tests).
+pub fun EncodeKtx2Container(
+	vkFormat: U32,
+	typeSize: U32,
+	pixelWidth: U32,
+	pixelHeight: U32,
+	supercompression: Ktx2Supercompression,
+	levelPayloads: List[List[U8]],
+	uncompressedLens: List[U64],
+	basicDfd: Option[Ktx2BasicDfd],
+) -> List[U8] ! Render3dError {
+	if pixelWidth == 0u32 || levelPayloads.Len() == 0 || levelPayloads.Len() != uncompressedLens.Len() {
+		return .Err(Render3dError.New(.InvalidArgument, "ktx2: invalid dimensions or level payload list"))
+	}
+	let levelCount = levelPayloads.Len() as U32
+	let indexEnd = KTX2_HEADER_BYTES + levelPayloads.Len() * KTX2_LEVEL_INDEX_BYTES
+
+	let dfdBytes: List[U8] = []
+	match basicDfd {
+		.Some(d) => {
+			let blockSize = 24u32
+			let totalSize = 28u32
+			AppendKtxU32LE(dfdBytes, totalSize)
+			AppendKtxU32LE(dfdBytes, 0u32)
+			AppendKtxU32LE(dfdBytes, 2u32 | (blockSize << 16u32))
+			dfdBytes.Push(d.colorModel)
+			dfdBytes.Push(d.colorPrimaries)
+			dfdBytes.Push(d.transferFunction)
+			dfdBytes.Push(d.flags)
+			dfdBytes.Push(if d.texelBlockWidth > 0u8 {
+				d.texelBlockWidth - 1u8
+			} else {
+				0u8
+			})
+			dfdBytes.Push(if d.texelBlockHeight > 0u8 {
+				d.texelBlockHeight - 1u8
+			} else {
+				0u8
+			})
+			dfdBytes.Push(if d.texelBlockDepth > 0u8 {
+				d.texelBlockDepth - 1u8
+			} else {
+				0u8
+			})
+			dfdBytes.Push(0u8)
+			dfdBytes.Push(d.bytesPlane0)
+			dfdBytes.Push(0u8)
+			dfdBytes.Push(0u8)
+			dfdBytes.Push(0u8)
+			AppendKtxU32LE(dfdBytes, 0u32)
+		}
+		.None => {}
+	}
+
+	let dfdOff = if dfdBytes.Len() > 0 {
+		indexEnd as U32
+	} else {
+		0u32
+	}
+	let dfdLen = dfdBytes.Len() as U32
+	var cursor = (indexEnd + dfdBytes.Len()) as U64
+
+	let out: List[U8] = List[U8].WithCapacity(indexEnd + dfdBytes.Len() + 128)
+	// 12-byte KTX2 identifier
+	out.Push(0xABu8)
+	out.Push(0x4Bu8)
+	out.Push(0x54u8)
+	out.Push(0x58u8)
+	out.Push(0x20u8)
+	out.Push(0x32u8)
+	out.Push(0x30u8)
+	out.Push(0xBBu8)
+	out.Push(0x0Du8)
+	out.Push(0x0Au8)
+	out.Push(0x1Au8)
+	out.Push(0x0Au8)
+	AppendKtxU32LE(out, vkFormat)
+	AppendKtxU32LE(out, typeSize)
+	AppendKtxU32LE(out, pixelWidth)
+	AppendKtxU32LE(out, pixelHeight)
+	AppendKtxU32LE(out, 0u32)
+	AppendKtxU32LE(out, 0u32)
+	AppendKtxU32LE(out, 1u32)
+	AppendKtxU32LE(out, levelCount)
+	AppendKtxU32LE(out, supercompression.ToU32())
+	AppendKtxU32LE(out, dfdOff)
+	AppendKtxU32LE(out, dfdLen)
+	AppendKtxU32LE(out, 0u32)
+	AppendKtxU32LE(out, 0u32)
+	AppendKtxU64LE(out, 0u64)
+	AppendKtxU64LE(out, 0u64)
+
+	var i: I64 = 0
+	for i < levelPayloads.Len() {
+		let plen = levelPayloads[i].Len() as U64
+		AppendKtxU64LE(out, cursor)
+		AppendKtxU64LE(out, plen)
+		AppendKtxU64LE(out, uncompressedLens[i])
+		cursor += plen
+		i += 1
+	}
+	if dfdBytes.Len() > 0 {
+		out.AppendSlice(dfdBytes.AsSlice())
+	}
+	for payload in levelPayloads {
+		if payload.Len() > 0 {
+			out.AppendSlice(payload.AsSlice())
+		}
+	}
+	.Ok(out)
+}
