@@ -4,6 +4,25 @@
 import core.math
 import vecmath
 
+struct BvhTriGeom {
+	v0x: F64
+	v0y: F64
+	v0z: F64
+	e1x: F64
+	e1y: F64
+	e1z: F64
+	e2x: F64
+	e2y: F64
+	e2z: F64
+}
+
+struct BvhTriMeta {
+	normal: vecmath.Vec3
+	nodeId: NodeId
+	meshIndex: I32
+	triangleIndex: I32
+}
+
 struct BvhTri3d {
 	v0: vecmath.Vec3
 	e1: vecmath.Vec3
@@ -134,7 +153,7 @@ fun RayAabbPtr(
 @NoGC
 fun BvhRaycastFastNoGc(
 	nPtr: *BvhNode3d,
-	tPtr: *BvhTri3d,
+	tPtr: *BvhTriGeom,
 	root: I32,
 	ox: F64,
 	oy: F64,
@@ -148,7 +167,7 @@ fun BvhRaycastFastNoGc(
 	zeroMask: I64,
 	maxDist: F64,
 ) -> struct(I64, F64, F64, F64) {
-	// SAFETY: caller pins nodes/tris; tris are reordered contiguously by BuildBvhIterative.
+	// SAFETY: caller pins nodes/triGeoms; triGeoms are reordered contiguously by BuildBvhIterative.
 	unsafe {
 		let tRoot = RayAabbPtr(ox, oy, oz, invX, invY, invZ, zeroMask, nPtr + root as I64, maxDist)
 		if tRoot < 0.0 || tRoot > maxDist {
@@ -159,10 +178,15 @@ fun BvhRaycastFastNoGc(
 		var bestU: F64 = 0.0
 		var bestV: F64 = 0.0
 		var stackArr: Array[I32, 32] = Array.Zero()
+		var stackDist: Array[F64, 32] = Array.Zero()
 		stackArr[0] = root
+		stackDist[0] = tRoot
 		var sp: I64 = 1
 		for sp > 0 {
 			sp -= 1
+			if stackDist[sp] > bestDist {
+				continue
+			}
 			let node = nPtr + stackArr[sp] as I64
 			let cnt = node.count as I64
 			if cnt > 0 {
@@ -171,34 +195,55 @@ fun BvhRaycastFastNoGc(
 				var triIdx = first
 				for triIdx < end {
 					let tri = tPtr + triIdx
-					let e1x = tri.e1.x
-					let e1y = tri.e1.y
-					let e1z = tri.e1.z
-					let e2x = tri.e2.x
-					let e2y = tri.e2.y
-					let e2z = tri.e2.z
+					let e1x = tri.e1x
+					let e1y = tri.e1y
+					let e1z = tri.e1z
+					let e2x = tri.e2x
+					let e2y = tri.e2y
+					let e2z = tri.e2z
 					let hx = dy * e2z - dz * e2y
 					let hy = dz * e2x - dx * e2z
 					let hz = dx * e2y - dy * e2x
 					let a = e1x * hx + e1y * hy + e1z * hz
-					if a <= -1e-12 || a >= 1e-12 {
-						let f = 1.0 / a
-						let sx = ox - tri.v0.x
-						let sy = oy - tri.v0.y
-						let sz = oz - tri.v0.z
-						let u = f * (sx * hx + sy * hy + sz * hz)
-						if u >= 0.0 && u <= 1.0 {
+					if a >= 1e-12 {
+						let sx = ox - tri.v0x
+						let sy = oy - tri.v0y
+						let sz = oz - tri.v0z
+						let uDet = sx * hx + sy * hy + sz * hz
+						if uDet >= 0.0 && uDet <= a {
 							let qx = sy * e1z - sz * e1y
 							let qy = sz * e1x - sx * e1z
 							let qz = sx * e1y - sy * e1x
-							let v = f * (dx * qx + dy * qy + dz * qz)
-							if v >= 0.0 && u + v <= 1.0 {
-								let t = f * (e2x * qx + e2y * qy + e2z * qz)
-								if t >= 1e-9 && t < bestDist {
-									bestDist = t
+							let vDet = dx * qx + dy * qy + dz * qz
+							if vDet >= 0.0 && uDet + vDet <= a {
+								let tDet = e2x * qx + e2y * qy + e2z * qz
+								if tDet >= 1e-9 * a && tDet < bestDist * a {
+									let f = 1.0 / a
+									bestDist = tDet * f
 									bestTriIdx = triIdx
-									bestU = u
-									bestV = v
+									bestU = uDet * f
+									bestV = vDet * f
+								}
+							}
+						}
+					} else if a <= -1e-12 {
+						let sx = ox - tri.v0x
+						let sy = oy - tri.v0y
+						let sz = oz - tri.v0z
+						let uDet = sx * hx + sy * hy + sz * hz
+						if uDet <= 0.0 && uDet >= a {
+							let qx = sy * e1z - sz * e1y
+							let qy = sz * e1x - sx * e1z
+							let qz = sx * e1y - sy * e1x
+							let vDet = dx * qx + dy * qy + dz * qz
+							if vDet <= 0.0 && uDet + vDet >= a {
+								let tDet = e2x * qx + e2y * qy + e2z * qz
+								if tDet <= 1e-9 * a && tDet > bestDist * a {
+									let f = 1.0 / a
+									bestDist = tDet * f
+									bestTriIdx = triIdx
+									bestU = uDet * f
+									bestV = vDet * f
 								}
 							}
 						}
@@ -226,10 +271,14 @@ fun BvhRaycastFastNoGc(
 					}
 					if tL <= tR {
 						stackArr[sp] = rightIdx
+						stackDist[sp] = tR
 						stackArr[sp + 1] = leftIdx
+						stackDist[sp + 1] = tL
 					} else {
 						stackArr[sp] = leftIdx
+						stackDist[sp] = tL
 						stackArr[sp + 1] = rightIdx
+						stackDist[sp + 1] = tR
 					}
 					sp += 2
 				} else if hitL {
@@ -237,12 +286,14 @@ fun BvhRaycastFastNoGc(
 						return .(-2, bestDist, bestU, bestV)
 					}
 					stackArr[sp] = leftIdx
+					stackDist[sp] = tL
 					sp += 1
 				} else if hitR {
 					if sp >= 32 {
 						return .(-2, bestDist, bestU, bestV)
 					}
 					stackArr[sp] = rightIdx
+					stackDist[sp] = tR
 					sp += 1
 				}
 			}
@@ -330,36 +381,45 @@ fun RayAabbNearDist(
 	tMin
 }
 
-fun IntersectTriMollerTrumbore(origin: vecmath.Vec3, dir: vecmath.Vec3, tri: BvhTri3d, maxDist: F64) -> ?PickHit3d {
-	let h = dir.Cross(tri.e2)
-	let a = tri.e1.Dot(h)
+fun IntersectTriMollerTrumbore(
+	origin: vecmath.Vec3,
+	dir: vecmath.Vec3,
+	geom: BvhTriGeom,
+	meta: BvhTriMeta,
+	maxDist: F64,
+) -> ?PickHit3d {
+	let e1 = vecmath.Vec3.New(geom.e1x, geom.e1y, geom.e1z)
+	let e2 = vecmath.Vec3.New(geom.e2x, geom.e2y, geom.e2z)
+	let v0 = vecmath.Vec3.New(geom.v0x, geom.v0y, geom.v0z)
+	let h = dir.Cross(e2)
+	let a = e1.Dot(h)
 	if a > -1e-12 && a < 1e-12 {
 		return .None
 	}
 	let f = 1.0 / a
-	let s = origin.Sub(tri.v0)
+	let s = origin.Sub(v0)
 	let u = f * s.Dot(h)
 	if u < 0.0 || u > 1.0 {
 		return .None
 	}
-	let q = s.Cross(tri.e1)
+	let q = s.Cross(e1)
 	let v = f * dir.Dot(q)
 	if v < 0.0 || u + v > 1.0 {
 		return .None
 	}
-	let t = f * tri.e2.Dot(q)
+	let t = f * e2.Dot(q)
 	if t < 1e-9 || t > maxDist {
 		return .None
 	}
 	let pt = origin.Add(dir.Scale(t))
 	.Some(PickHit3d{
 		hit: true
-		nodeId: tri.nodeId
-		meshIndex: tri.meshIndex
-		triangleIndex: tri.triangleIndex
+		nodeId: meta.nodeId
+		meshIndex: meta.meshIndex
+		triangleIndex: meta.triangleIndex
 		distance: t
 		point: pt
-		normal: tri.normal
+		normal: meta.normal
 		baryU: u
 		baryV: v
 	})

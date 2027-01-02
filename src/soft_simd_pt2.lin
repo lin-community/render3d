@@ -359,7 +359,8 @@ fun ShadePbrPt2Quad(
 		let vD0Lz = simd.F32x4.Splat(cPtr[CF_D0LZ])
 		let vD0Nl = vNx.Fma(vD0Lx, vNy.Fma(vD0Ly, vNz.Mul(vD0Lz)))
 		if vD0Nl.x0 > 0.0f32 || vD0Nl.x1 > 0.0f32 || vD0Nl.x2 > 0.0f32 || vD0Nl.x3 > 0.0f32 {
-			let vShF = if (flags & SF_NEED_SH) != 0 {
+			let vNlc = vZero.Max(vOne.Min(vD0Nl))
+			let vRad = if (flags & SF_NEED_SH) != 0 {
 				SampleShadowQuad(
 					sPtr,
 					(flags >> 25) & 0xFFFF,
@@ -371,17 +372,11 @@ fun ShadePbrPt2Quad(
 					vLsz,
 					vD0Nl,
 					mask,
-				)
+				).Mul(vNlc)
 			} else {
-				simd.F32x4.New(
-					if vD0Nl.x0 > 0.0f32 { 1.0f32 } else { 0.0f32 },
-					if vD0Nl.x1 > 0.0f32 { 1.0f32 } else { 0.0f32 },
-					if vD0Nl.x2 > 0.0f32 { 1.0f32 } else { 0.0f32 },
-					if vD0Nl.x3 > 0.0f32 { 1.0f32 } else { 0.0f32 },
-				)
+				vNlc
 			}
-			if vShF.x0 > 0.0f32 || vShF.x1 > 0.0f32 || vShF.x2 > 0.0f32 || vShF.x3 > 0.0f32 {
-				let vNlc = vZero.Max(vOne.Min(vD0Nl))
+			if vRad.x0 > 0.0f32 || vRad.x1 > 0.0f32 || vRad.x2 > 0.0f32 || vRad.x3 > 0.0f32 {
 				let vHxRaw = vD0Lx.Add(vVdx)
 				let vHyRaw = vD0Ly.Add(vVdy)
 				let vHzRaw = vD0Lz.Add(vVdz)
@@ -401,7 +396,6 @@ fun ShadePbrPt2Quad(
 				let vFg = vOne.Sub(vF0g).Fma(vFresBase, vF0g)
 				let vFb = vOne.Sub(vF0b).Fma(vFresBase, vF0b)
 				let vSpec = vNdf.Mul(vGV).Mul(vGL).Div(vFourNdv.Fma(vNlc, vEpsSpec))
-				let vRad = vShF.Mul(vNlc)
 				outR = simd.F32x4
 					.Splat(cPtr[CF_D0R])
 					.Mul(vRad)

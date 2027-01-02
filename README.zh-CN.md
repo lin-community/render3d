@@ -10,10 +10,10 @@
 
 ```toml
 [dependencies]
-"lin-community/render3d" = "0.1.4"
+"lin-community/render3d" = "0.1.6"
 ```
 
-要求 Lin `>=0.22.0-rc.1`。
+要求 Lin `>=0.22.0`。
 
 ## 全局数学与色彩约定
 
@@ -77,9 +77,11 @@ fun RenderDemo(var target: draw2d.SurfaceRgba) -> Unit ! render3d.Render3dError 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
+lin test --no-cache --ubsan -v .
 ```
 
 ## Performance Baselines（性能基准：`0.1.3` → `0.1.4`）
@@ -97,10 +99,10 @@ lin test --no-cache --race -v .
 | `BenchBvhRaycast1000Rays` | `232.9 µs` | **`188.3 µs`** | **`1.24×`** | `±2.3%` | `0 B / 0` | 2k 三角形球体 BVH 上 1,000 条射线（叶子连续三角形布局 + 从近到远 `@NoGC` 栈遍历） |
 
 `0.1.4` 将几何变换、骨骼蒙皮、BVH 射线拾取与软件光栅核心全面升级至 4 像素宽 `core.simd.F32x4`（x86_64 下同步支持 `F32x8` AVX2），全程 `0 B / 0 allocs/op`：
-- **精确 Top-Left 水平 Span 裁剪 + 4 像素宽 `F32x4` 扫描线着色器**（`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_pt2.lin`, `soft_raster_hf.lin`）：逐行代数求解精确 `[xStart, xEnd]` 跨度（零空像素扫描、与 Top-Left 填充规则逐像素一致），按 4 像素 `F32x4` 步进线性化透视属性，内置 4 像素 Early-Z 跳过、硬件 `F32x4.Sqrt()` 法线/视线/半程归一化、4 路二进制快速幂 Blinn 高光、4 路 Cook-Torrance PBR（GGX/Smith/Schlick）、4 路点光源/半球光/雾效、跨架构 NaN 安全截断（`lo.Max(hi.Min(v))`）以及 4 通道 `F32x4` 双线性纹理采样。
+- **精确 Top-Left 水平 Span 裁剪 + 4 像素宽 `F32x4` 扫描线着色器**（`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_blinn_dir.lin`, `soft_raster_pbr_dir.lin`, `soft_raster_pt2.lin`, `soft_raster_pbr_pt2.lin`, `soft_raster_hf.lin`）：逐行代数求解精确 `[xStart, xEnd]` 跨度（零空像素扫描、与 Top-Left 填充规则逐像素一致），按 4 像素 `F32x4` 步进线性化透视属性，内置 4 像素 Early-Z 跳过、硬件 `F32x4.Sqrt()` 法线/视线/半程归一化、4 路二进制快速幂 Blinn 高光、4 路 Cook-Torrance PBR（GGX/Smith/Schlick）、4 路点光源/半球光/雾效、跨架构 NaN 安全截断（`lo.Max(hi.Min(v))`）以及 4 通道 `F32x4` 双线性纹理采样。
 - **4 路 SIMD 阴影贴图光栅化与深度缓冲清零**（`soft_shadow.lin`, `simd_dispatch_other.lin`, `simd_dispatch_x64.lin`）：`@NoGC` 精确 Span `F32x4.Min` 阴影深度写入、4× 展开固定指针 `ClearF32BufferSimd` 以及 2× 展开固定指针 `TransformVerticesSoaSimd`。
-- **SIMD 线性混合蒙皮**（`gltf_import.lin`）：固定原始指针 + 快速 IEEE-754 有限值预校验 + `F32x4` 列主序关节矩阵变换（复用 `c0..c2` 同步完成位置与法线混合）。
-- **叶子连续内存 + 从近到远 BVH 射线拾取**（`bvh.lin`, `bvh_geom.lin`）：构建期将三角形按叶子顺序连续重排，射线遍历使用 `@NoGC` 栈分配与从近到远子节点压栈策略。
+- **SIMD 线性混合蒙皮**（`skinning.lin`, `gltf_import.lin`）：单次固定原始指针 + 4 路 `F32x4` 有限值预校验 + `F32x4` 列主序关节矩阵变换（复用 `c0..c2` 同步完成位置与法线混合）。
+- **紧凑叶子连续内存 + 从近到远 BVH 射线拾取**（`bvh.lin`, `bvh_build.lin`, `bvh_geom.lin`）：构建期将三角形重排为紧凑 72 字节 `BvhTriGeom` + `BvhTriMeta` 数组，射线遍历采用 `@NoGC` 从近到远栈分配、`stackDist` 提前子树剔除与延迟除法 Möller-Trumbore 相交（零逐射线堆分配）。
 - `soft_opt_diff_test.lin` 与 `soft_opt_diff2_test.lin` 覆盖全部 `fastMode 1–7` 与 `3` 与参考 `ShadeFragment` 对拍通过（`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left 零裂缝, Early-Z 深度一致）。
 
 ## Known Limitations（已知限制）

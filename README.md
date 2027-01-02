@@ -10,10 +10,10 @@ Zero FFI, zero `@Extern` / `@Link` — compiles cleanly to Native (x86_64 / ARM6
 
 ```toml
 [dependencies]
-"lin-community/render3d" = "0.1.4"
+"lin-community/render3d" = "0.1.6"
 ```
 
-Requires Lin `>=0.22.0-rc.1`.
+Requires Lin `>=0.22.0`.
 
 ## Conventions
 
@@ -77,9 +77,11 @@ fun RenderDemo(var target: draw2d.SurfaceRgba) -> Unit ! render3d.Render3dError 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
+lin test --no-cache --ubsan -v .
 ```
 
 ## Performance Baselines (`0.1.3` → `0.1.4`)
@@ -97,10 +99,10 @@ Measured serially on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-r
 | `BenchBvhRaycast1000Rays` | `232.9 µs` | **`188.3 µs`** | **`1.24×`** | `±2.3%` | `0 B / 0` | 1,000 rays against 2k-tri sphere BVH (leaf-contiguous triangles + front-to-back `@NoGC` stack traversal) |
 
 `0.1.4` upgrades the hot geometry, skinning, BVH, and software rasterizer pipelines to 4-pixel-wide `core.simd.F32x4` (and `F32x8` AVX2 on x86_64) at `0 B / 0 allocs/op`:
-- **Exact Top-Left Horizontal Span Clipping + 4-wide `F32x4` Scanline Shaders** (`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_pt2.lin`, `soft_raster_hf.lin`): computes exact `[xStart, xEnd]` per scanline (zero empty pixels scanned, bit-exact Top-Left coverage), steps linearized perspective gradients across 4-pixel `F32x4` chunks with 4-wide Early-Z skip, hardware `F32x4.Sqrt()` normal/view/half normalization, 4-wide binary-exponentiation Blinn specular, 4-wide Cook-Torrance PBR GGX/Smith/Schlick, 4-wide point lights / hemisphere / fog, cross-arch NaN-safe clamps (`lo.Max(hi.Min(v))`), and 4-channel `F32x4` bilinear texture filtering.
+- **Exact Top-Left Horizontal Span Clipping + 4-wide `F32x4` Scanline Shaders** (`soft_simd_span.lin`, `soft_simd_pt2.lin`, `soft_raster_loops.lin`, `soft_raster_blinn_dir.lin`, `soft_raster_pbr_dir.lin`, `soft_raster_pt2.lin`, `soft_raster_pbr_pt2.lin`, `soft_raster_hf.lin`): computes exact `[xStart, xEnd]` per scanline (zero empty pixels scanned, bit-exact Top-Left coverage), steps linearized perspective gradients across 4-pixel `F32x4` chunks with 4-wide Early-Z skip, hardware `F32x4.Sqrt()` normal/view/half normalization, 4-wide binary-exponentiation Blinn specular, 4-wide Cook-Torrance PBR GGX/Smith/Schlick, 4-wide point lights / hemisphere / fog, cross-arch NaN-safe clamps (`lo.Max(hi.Min(v))`), and 4-channel `F32x4` bilinear texture filtering.
 - **4-wide SIMD Shadow Map Rasterizer & Depth Clears** (`soft_shadow.lin`, `simd_dispatch_other.lin`, `simd_dispatch_x64.lin`): `@NoGC` exact-span `F32x4.Min` shadow depth writing, 4× unrolled pinned `ClearF32BufferSimd`, and 2× unrolled pinned `TransformVerticesSoaSimd`.
-- **SIMD Linear Blend Skinning** (`gltf_import.lin`): pinned raw pointers + fast IEEE-754 finiteness pre-validation + `F32x4` column-major joint matrix transform reusing `c0..c2` for position and normal blends.
-- **Leaf-Contiguous Front-to-Back BVH Raycast** (`bvh.lin`, `bvh_geom.lin`): reorders triangles contiguously at build time and runs `@NoGC` front-to-back child-ordered stack traversal with zero per-ray heap allocation.
+- **SIMD Linear Blend Skinning** (`skinning.lin`, `gltf_import.lin`): single-pin raw pointers + 4-wide `F32x4` finiteness pre-validation + `F32x4` column-major joint matrix transform reusing `c0..c2` for position and normal blends.
+- **Compact Leaf-Contiguous Front-to-Back BVH Raycast** (`bvh.lin`, `bvh_build.lin`, `bvh_geom.lin`): reorders triangles into compact 72-byte `BvhTriGeom` + `BvhTriMeta` arrays at build time and runs `@NoGC` front-to-back child-ordered stack traversal with `stackDist` early subtree culling and delayed-division Möller-Trumbore intersection (zero per-ray heap allocation).
 - Differential parity verified in `soft_opt_diff_test.lin` and `soft_opt_diff2_test.lin` across all modes `fastMode 1–7` & `3` vs reference `ShadeFragment` (`max |ΔRGB| <= 2`, `PSNR >= 45 dB`, Top-Left zero cracks, Early-Z depth match).
 
 ## Known Limitations

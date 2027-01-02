@@ -57,16 +57,23 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed -v .
 
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
 
-      - name: Pure Lin boundary scan (Linux)
+      - name: UBSan tests (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
+
+      - name: Pure Lin, file size, and SAFETY audit (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -75,3 +82,24 @@ jobs:
             echo "ERROR: non-pure construct found in non-test src/"
             exit 1
           fi
+          python3 - <<'PY'
+          import glob, re, sys
+
+          files = sorted(f for f in glob.glob('src/**/*.lin', recursive=True) if not f.endswith('_test.lin'))
+          errors = []
+          for f in files:
+              lines = open(f, 'r', encoding='utf-8').read().splitlines()
+              if len(lines) > 600:
+                  errors.append(f"{f}: {len(lines)} lines (> 600)")
+              for i, line in enumerate(lines):
+                  code = line.split('//', 1)[0]
+                  if re.search(r'\bunsafe\b', code):
+                      window = lines[max(0, i - 3):i + 1]
+                      if not any('// SAFETY:' in w for w in window):
+                          errors.append(f"{f}:{i + 1}: missing // SAFETY: within 3 lines above unsafe")
+          if errors:
+              for e in errors:
+                  print("ERROR:", e)
+              sys.exit(1)
+          print(f"OK: audited {len(files)} non-test .lin files (<= 600L, 100% // SAFETY:)")
+          PY

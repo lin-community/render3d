@@ -1,15 +1,9 @@
-//! glTF 2.0 scene importer (`FromGltfScene`) and CPU Linear Blend Skinning (`ApplySkinningInto`).
+//! glTF 2.0 scene importer (`FromGltfScene`).
 
 import core.math
-import core.simd
 import gltf
 import image
 import vecmath
-
-@NoGC
-fun IsFiniteF32G(x: F32) -> Bool {
-	x - x == 0.0f32
-}
 
 fun Mat4FromGltfF32(m: List[F32]) -> vecmath.Mat4 {
 	if m.Len() != 16 {
@@ -74,39 +68,7 @@ fun DecomposeLocalMatrix(m: vecmath.Mat4) -> Transform3d {
 	Transform3d{ position: pos; rotation: rot; scale: vecmath.Vec3.New(sx, sy, sz) }
 }
 
-fun ConvertPrimitiveToMesh(name: String, prim: gltf.GltfPrimitive, limits: Render3dLimits) -> Mesh3d ! Render3dError {
-	if prim.mode != gltf.MODE_TRIANGLES {
-		return .Err(Render3dError.New(.InvalidGeometry, "gltf: only TRIANGLES primitive mode is supported"))
-	}
-	let pos: List[F32] = List[F32].WithCapacity(prim.positions.Len())
-	var i: I64 = 0
-	for i < prim.positions.Len() {
-		pos.Push(prim.positions[i])
-		i += 1
-	}
-	let norm: List[F32] = List[F32].WithCapacity(prim.normals.Len())
-	i = 0
-	for i < prim.normals.Len() {
-		norm.Push(prim.normals[i])
-		i += 1
-	}
-	let uv: List[F32] = List[F32].WithCapacity(prim.texCoords.Len())
-	i = 0
-	for i < prim.texCoords.Len() {
-		uv.Push(prim.texCoords[i])
-		i += 1
-	}
-	let idx: List[U32] = List[U32].WithCapacity(prim.indices.Len())
-	i = 0
-	for i < prim.indices.Len() {
-		idx.Push(prim.indices[i])
-		i += 1
-	}
-	var mesh = try Mesh3d.Create(name, pos, norm, uv, idx, limits)
-	if mesh.normals.Len() == 0 {
-		mesh.ComputeFlatNormals()
-	}
-	// Read optional skinning attributes via GltfPrimitive.Attribute(...)
+fun AttachSkinningAttrs(prim: gltf.GltfPrimitive, var mesh: Mesh3d) {
 	match prim.Attribute("JOINTS_0") {
 		.Some(ja) => {
 			if ja.componentCount == 4 && ja.values.Len() == mesh.VertexCount() * 4 {
@@ -143,16 +105,45 @@ fun ConvertPrimitiveToMesh(name: String, prim: gltf.GltfPrimitive, limits: Rende
 		}
 		.None => {}
 	}
+}
+
+fun ConvertPrimitiveToMesh(name: String, prim: gltf.GltfPrimitive, limits: Render3dLimits) -> Mesh3d ! Render3dError {
+	if prim.mode != gltf.MODE_TRIANGLES {
+		return .Err(Render3dError.New(.InvalidGeometry, "gltf: only TRIANGLES primitive mode is supported"))
+	}
+	let pos: List[F32] = List[F32].WithCapacity(prim.positions.Len())
+	var i: I64 = 0
+	for i < prim.positions.Len() {
+		pos.Push(prim.positions[i])
+		i += 1
+	}
+	let norm: List[F32] = List[F32].WithCapacity(prim.normals.Len())
+	i = 0
+	for i < prim.normals.Len() {
+		norm.Push(prim.normals[i])
+		i += 1
+	}
+	let uv: List[F32] = List[F32].WithCapacity(prim.texCoords.Len())
+	i = 0
+	for i < prim.texCoords.Len() {
+		uv.Push(prim.texCoords[i])
+		i += 1
+	}
+	let idx: List[U32] = List[U32].WithCapacity(prim.indices.Len())
+	i = 0
+	for i < prim.indices.Len() {
+		idx.Push(prim.indices[i])
+		i += 1
+	}
+	var mesh = try Mesh3d.Create(name, pos, norm, uv, idx, limits)
+	if mesh.normals.Len() == 0 {
+		mesh.ComputeFlatNormals()
+	}
+	AttachSkinningAttrs(prim, var mesh)
 	.Ok(mesh)
 }
 
-/// Imports a `gltf.GltfAsset` scene (default scene when `sceneIndex < 0`) into `Scene3d`.
-/// Embedded PNG/JPEG/WebP textures are decoded via `image.Decode` and explicitly byte-packed
-/// into `RGBA8888` `U32` (`0xRRGGBBAA`).
-pub fun FromGltfScene(asset: gltf.GltfAsset, sceneIndex: I64, limits: Render3dLimits) -> Scene3d ! Render3dError {
-	var scene = try Scene3d.NewWithLimits(limits)
-
-	// 1. Decode embedded textures (mapping glTF texture index -> Scene3d texture index)
+fun DecodeGltfTextures(asset: gltf.GltfAsset, limits: Render3dLimits, var scene: Scene3d) -> List[I32] ! Render3dError {
 	let texMap: List[I32] = List[I32].WithCapacity(asset.textures.Len())
 	var ti: I64 = 0
 	for ti < asset.textures.Len() {
@@ -178,8 +169,10 @@ pub fun FromGltfScene(asset: gltf.GltfAsset, sceneIndex: I64, limits: Render3dLi
 		texMap.Push(mapped)
 		ti += 1
 	}
+	.Ok(texMap)
+}
 
-	// 2. Import materials
+fun ImportGltfMaterials(asset: gltf.GltfAsset, texMap: List[I32], var scene: Scene3d) -> Unit ! Render3dError {
 	var mi: I64 = 0
 	for mi < asset.materials.Len() {
 		let gmat = asset.materials[mi]
@@ -231,6 +224,52 @@ pub fun FromGltfScene(asset: gltf.GltfAsset, sceneIndex: I64, limits: Render3dLi
 		_ = try scene.AddMaterial(mat)
 		mi += 1
 	}
+	.Ok(.())
+}
+
+fun AttachGltfNodeMesh(
+	gnode: gltf.GltfNode,
+	nid: NodeId,
+	meshStart: List[I32],
+	meshCount: List[I32],
+	primMatIdx: List[I32],
+	meshLen: I64,
+	var scene: Scene3d,
+) -> Unit ! Render3dError {
+	match gnode.mesh {
+		.Some(mIdx) => {
+			if mIdx < 0 || mIdx >= meshLen {
+				return .Ok(.())
+			}
+			let start = meshStart[mIdx] as I64
+			let count = meshCount[mIdx] as I64
+			if count == 1 {
+				try scene.AttachMesh(nid, start as I32, primMatIdx[start])
+			} else if count > 1 {
+				var k: I64 = 0
+				for k < count {
+					let pNode = try scene.AddNode(gnode.name, nid)
+					try scene.AttachMesh(pNode, (start + k) as I32, primMatIdx[start + k])
+					k += 1
+				}
+			}
+		}
+		.None => {}
+	}
+	.Ok(.())
+}
+
+/// Imports a `gltf.GltfAsset` scene (default scene when `sceneIndex < 0`) into `Scene3d`.
+/// Embedded PNG/JPEG/WebP textures are decoded via `image.Decode` and explicitly byte-packed
+/// into `RGBA8888` `U32` (`0xRRGGBBAA`).
+pub fun FromGltfScene(asset: gltf.GltfAsset, sceneIndex: I64, limits: Render3dLimits) -> Scene3d ! Render3dError {
+	var scene = try Scene3d.NewWithLimits(limits)
+
+	// 1. Decode embedded textures (mapping glTF texture index -> Scene3d texture index)
+	let texMap = try DecodeGltfTextures(asset, limits, var scene)
+
+	// 2. Import materials
+	try ImportGltfMaterials(asset, texMap, var scene)
 
 	// 3. Flatten glTF mesh primitives into Scene3d meshes
 	let meshStart: List[I32] = List[I32].WithCapacity(asset.meshes.Len())
@@ -305,25 +344,7 @@ pub fun FromGltfScene(asset: gltf.GltfAsset, sceneIndex: I64, limits: Render3dLi
 			}
 			.None => {}
 		}
-		match gnode.mesh {
-			.Some(mIdx) => {
-				if mIdx >= 0 && mIdx < asset.meshes.Len() {
-					let start = meshStart[mIdx] as I64
-					let count = meshCount[mIdx] as I64
-					if count == 1 {
-						try scene.AttachMesh(nid, start as I32, primMatIdx[start])
-					} else if count > 1 {
-						var k: I64 = 0
-						for k < count {
-							let pNode = try scene.AddNode(gnode.name, nid)
-							try scene.AttachMesh(pNode, (start + k) as I32, primMatIdx[start + k])
-							k += 1
-						}
-					}
-				}
-			}
-			.None => {}
-		}
+		try AttachGltfNodeMesh(gnode, nid, meshStart, meshCount, primMatIdx, asset.meshes.Len(), var scene)
 		var ci: I64 = 0
 		for ci < gnode.children.Len() {
 			stackGltf.Push(gnode.children[ci])
@@ -333,275 +354,4 @@ pub fun FromGltfScene(asset: gltf.GltfAsset, sceneIndex: I64, limits: Render3dLi
 	}
 	scene.UpdateTransforms()
 	.Ok(scene)
-}
-
-/// Applies CPU Linear Blend Skinning (LBS) using column-major 4x4 joint matrices
-/// produced by `gltf.SampleSkinMatrices`, writing deformed positions and normals
-/// into caller-owned `dstPositions` and `dstNormals`.
-@NoGC
-pub fun ApplySkinningInto(
-	srcPositions: Slice[F32],
-	srcNormals: Slice[F32],
-	joints: Slice[U16],
-	weights: Slice[F32],
-	jointMatrices: Slice[F32],
-	var dstPositions: List[F32],
-	var dstNormals: List[F32],
-) -> Unit ! Render3dError {
-	if srcPositions.Len() % 3 != 0 {
-		return .Err(Render3dError.New(.SkinningError, "skinning: srcPositions length must be a multiple of 3"))
-	}
-	let vCount = srcPositions.Len() / 3
-	if dstPositions.Len() < vCount * 3 {
-		return .Err(Render3dError.New(.SkinningError, "skinning: dstPositions buffer too small"))
-	}
-	let hasNormals = srcNormals.Len() > 0
-	if hasNormals {
-		if srcNormals.Len() != vCount * 3 {
-			return .Err(Render3dError.New(.SkinningError, "skinning: srcNormals length mismatch"))
-		}
-		if dstNormals.Len() < vCount * 3 {
-			return .Err(Render3dError.New(.SkinningError, "skinning: dstNormals buffer too small"))
-		}
-	}
-	if joints.Len() != vCount * 4 {
-		return .Err(Render3dError.New(.SkinningError, "skinning: joints length must equal vertexCount * 4"))
-	}
-	if weights.Len() != vCount * 4 {
-		return .Err(Render3dError.New(.SkinningError, "skinning: weights length must equal vertexCount * 4"))
-	}
-	if jointMatrices.Len() == 0 || jointMatrices.Len() % 16 != 0 {
-		return .Err(Render3dError.New(.SkinningError, "skinning: jointMatrices length must be a positive multiple of 16"))
-	}
-	let jointCount = jointMatrices.Len() / 16
-	if vCount == 0 {
-		return .Ok(.())
-	}
-
-	// Pre-validate all joint indices and finite weights/positions via pinned raw pointers.
-	fixed (srcPositions, joints, weights) {
-		// SAFETY: slices are pinned and verified for lengths vCount*3 / vCount*4 above.
-		unsafe {
-			let sp = srcPositions.AsPtr()
-			let jp = joints.AsPtr()
-			let wp = weights.AsPtr()
-			var vi: I64 = 0
-			for vi < vCount {
-				let vb = vi * 3
-				let jb = vi * 4
-				if !IsFiniteF32G(sp[vb]) || !IsFiniteF32G(sp[vb + 1]) || !IsFiniteF32G(sp[vb + 2]) {
-					return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source position"))
-				}
-				if !IsFiniteF32G(wp[jb]) || !IsFiniteF32G(wp[jb + 1]) ||
-						!IsFiniteF32G(wp[jb + 2]) || !IsFiniteF32G(wp[jb + 3]) {
-					return .Err(Render3dError.New(.SkinningError, "skinning: non-finite weight"))
-				}
-				if jp[jb] as I64 >= jointCount || jp[jb + 1] as I64 >= jointCount ||
-						jp[jb + 2] as I64 >= jointCount || jp[jb + 3] as I64 >= jointCount {
-					return .Err(Render3dError.New(.SkinningError, "skinning: joint index out of bounds"))
-				}
-				vi += 1
-			}
-		}
-	}
-	if hasNormals {
-		fixed (srcNormals) {
-			// SAFETY: srcNormals is pinned and verified to have length vCount * 3.
-			unsafe {
-				let sn = srcNormals.AsPtr()
-				let nLen = vCount * 3
-				var ni: I64 = 0
-				for ni < nLen {
-					if !IsFiniteF32G(sn[ni]) {
-						return .Err(Render3dError.New(.SkinningError, "skinning: non-finite source normal"))
-					}
-					ni += 1
-				}
-			}
-		}
-		fixed (srcPositions, srcNormals, joints, weights, jointMatrices, dstPositions, dstNormals) {
-			// SAFETY: all 7 buffers are pinned and pre-validated for bounds above.
-			unsafe {
-				let sp = srcPositions.AsPtr()
-				let sn = srcNormals.AsPtr()
-				let jp = joints.AsPtr()
-				let wp = weights.AsPtr()
-				let jm = jointMatrices.AsPtr()
-				let dp = dstPositions.AsPtr()
-				let dn = dstNormals.AsPtr()
-				var vi: I64 = 0
-				for vi < vCount {
-					let vb = vi * 3
-					let jb = vi * 4
-					let px = sp[vb]
-					let py = sp[vb + 1]
-					let pz = sp[vb + 2]
-					let snx = sn[vb]
-					let sny = sn[vb + 1]
-					let snz = sn[vb + 2]
-					let w0 = wp[jb]
-					let w1 = wp[jb + 1]
-					let w2 = wp[jb + 2]
-					let w3 = wp[jb + 3]
-					let wSum = w0 + w1 + w2 + w3
-					if wSum <= 1e-6f32 && wSum >= -1e-6f32 {
-						dp[vb] = px
-						dp[vb + 1] = py
-						dp[vb + 2] = pz
-						dn[vb] = snx
-						dn[vb + 1] = sny
-						dn[vb + 2] = snz
-						vi += 1
-						continue
-					}
-					let invSum = 1.0f32 / wSum
-					let vpx = simd.F32x4.Splat(px)
-					let vpy = simd.F32x4.Splat(py)
-					let vpz = simd.F32x4.Splat(pz)
-					let vnx = simd.F32x4.Splat(snx)
-					let vny = simd.F32x4.Splat(sny)
-					let vnz = simd.F32x4.Splat(snz)
-					var accP = simd.F32x4.Zero()
-					var accN = simd.F32x4.Zero()
-
-					if w0 != 0.0f32 {
-						let mb = jp[jb] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						let vw = simd.F32x4.Splat(w0 * invSum)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
-						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
-					}
-					if w1 != 0.0f32 {
-						let mb = jp[jb + 1] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						let vw = simd.F32x4.Splat(w1 * invSum)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
-						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
-					}
-					if w2 != 0.0f32 {
-						let mb = jp[jb + 2] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						let vw = simd.F32x4.Splat(w2 * invSum)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
-						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
-					}
-					if w3 != 0.0f32 {
-						let mb = jp[jb + 3] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						let vw = simd.F32x4.Splat(w3 * invSum)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3))).Fma(vw, accP)
-						accN = c0.Fma(vnx, c1.Fma(vny, c2.Mul(vnz))).Fma(vw, accN)
-					}
-					dp[vb] = accP.x0
-					dp[vb + 1] = accP.x1
-					dp[vb + 2] = accP.x2
-					let nxOut = accN.x0
-					let nyOut = accN.x1
-					let nzOut = accN.x2
-					let nLenSq = nxOut * nxOut + nyOut * nyOut + nzOut * nzOut
-					if nLenSq > 1e-12f32 {
-						let invN = FastInvSqrtF32(nLenSq)
-						dn[vb] = nxOut * invN
-						dn[vb + 1] = nyOut * invN
-						dn[vb + 2] = nzOut * invN
-					} else {
-						dn[vb] = snx
-						dn[vb + 1] = sny
-						dn[vb + 2] = snz
-					}
-					vi += 1
-				}
-			}
-		}
-	} else {
-		fixed (srcPositions, joints, weights, jointMatrices, dstPositions) {
-			// SAFETY: all 5 buffers are pinned and pre-validated for bounds above.
-			unsafe {
-				let sp = srcPositions.AsPtr()
-				let jp = joints.AsPtr()
-				let wp = weights.AsPtr()
-				let jm = jointMatrices.AsPtr()
-				let dp = dstPositions.AsPtr()
-				var vi: I64 = 0
-				for vi < vCount {
-					let vb = vi * 3
-					let jb = vi * 4
-					let px = sp[vb]
-					let py = sp[vb + 1]
-					let pz = sp[vb + 2]
-					let w0 = wp[jb]
-					let w1 = wp[jb + 1]
-					let w2 = wp[jb + 2]
-					let w3 = wp[jb + 3]
-					let wSum = w0 + w1 + w2 + w3
-					if wSum <= 1e-6f32 && wSum >= -1e-6f32 {
-						dp[vb] = px
-						dp[vb + 1] = py
-						dp[vb + 2] = pz
-						vi += 1
-						continue
-					}
-					let invSum = 1.0f32 / wSum
-					let vpx = simd.F32x4.Splat(px)
-					let vpy = simd.F32x4.Splat(py)
-					let vpz = simd.F32x4.Splat(pz)
-					var accP = simd.F32x4.Zero()
-
-					if w0 != 0.0f32 {
-						let mb = jp[jb] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
-							.Fma(simd.F32x4.Splat(w0 * invSum), accP)
-					}
-					if w1 != 0.0f32 {
-						let mb = jp[jb + 1] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
-							.Fma(simd.F32x4.Splat(w1 * invSum), accP)
-					}
-					if w2 != 0.0f32 {
-						let mb = jp[jb + 2] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
-							.Fma(simd.F32x4.Splat(w2 * invSum), accP)
-					}
-					if w3 != 0.0f32 {
-						let mb = jp[jb + 3] as I64 * 16
-						let c0 = simd.F32x4.Load(jm + mb)
-						let c1 = simd.F32x4.Load(jm + mb + 4)
-						let c2 = simd.F32x4.Load(jm + mb + 8)
-						let c3 = simd.F32x4.Load(jm + mb + 12)
-						accP = c0.Fma(vpx, c1.Fma(vpy, c2.Fma(vpz, c3)))
-							.Fma(simd.F32x4.Splat(w3 * invSum), accP)
-					}
-					dp[vb] = accP.x0
-					dp[vb + 1] = accP.x1
-					dp[vb + 2] = accP.x2
-					vi += 1
-				}
-			}
-		}
-	}
-	.Ok(.())
 }

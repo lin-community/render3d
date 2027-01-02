@@ -85,6 +85,7 @@ fun SampleTexFlat(
 	// SAFETY: x0, x1 in [0, tw), y0, y1 in [0, th); texPtr pinned for >= tw * th elems.
 	let c00 = UnpackPixelF32x4(unsafe { texPtr[row0 + x0] })
 	let c10 = UnpackPixelF32x4(unsafe { texPtr[row0 + x1] })
+	// SAFETY: x0, x1 in [0, tw), y1 in [0, th); texPtr pinned for >= tw * th elems.
 	let c01 = UnpackPixelF32x4(unsafe { texPtr[row1 + x0] })
 	let c11 = UnpackPixelF32x4(unsafe { texPtr[row1 + x1] })
 	let vTx = simd.F32x4.Splat(tx)
@@ -151,7 +152,7 @@ fun SampleShadowFactorFast(
 			for ox <= 1 {
 				let xx = sx + ox
 				if xx >= 0 && xx < shadowSize {
-					// SAFETY: xx, yy in [0, shadowSize).
+					// SAFETY: xx, yy in [0, shadowSize); shadowPtr pinned for >= shadowSize * shadowSize elems.
 					if refZ <= unsafe { shadowPtr[rowOff + xx] } {
 						lit += 1.0f32
 					}
